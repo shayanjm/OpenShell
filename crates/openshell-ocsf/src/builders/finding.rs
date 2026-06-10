@@ -49,26 +49,6 @@ impl<'a> DetectionFindingBuilder<'a> {
     }
 
     #[must_use]
-    pub fn activity(mut self, id: ActivityId) -> Self {
-        self.activity = id;
-        self
-    }
-    #[must_use]
-    pub fn severity(mut self, id: SeverityId) -> Self {
-        self.severity = id;
-        self
-    }
-    #[must_use]
-    pub fn action(mut self, id: ActionId) -> Self {
-        self.action = Some(id);
-        self
-    }
-    #[must_use]
-    pub fn disposition(mut self, id: DispositionId) -> Self {
-        self.disposition = Some(id);
-        self
-    }
-    #[must_use]
     pub fn finding_info(mut self, info: FindingInfo) -> Self {
         self.finding_info = Some(info);
         self
@@ -86,11 +66,6 @@ impl<'a> DetectionFindingBuilder<'a> {
     #[must_use]
     pub fn risk_level(mut self, id: RiskLevelId) -> Self {
         self.risk_level = Some(id);
-        self
-    }
-    #[must_use]
-    pub fn message(mut self, msg: impl Into<String>) -> Self {
-        self.message = Some(msg.into());
         self
     }
     #[must_use]
@@ -147,11 +122,7 @@ impl<'a> DetectionFindingBuilder<'a> {
             self.severity,
             metadata,
         );
-        if let Some(msg) = self.message {
-            base.set_message(msg);
-        }
-        base.set_device(self.ctx.device());
-        base.set_container(self.ctx.container());
+        self.ctx.apply_common_fields(&mut base, None, self.message);
 
         OcsfEvent::DetectionFinding(DetectionFindingEvent {
             base,
@@ -177,6 +148,10 @@ impl<'a> DetectionFindingBuilder<'a> {
         })
     }
 }
+
+impl_activity_setter!(DetectionFindingBuilder);
+impl_action_disposition_setters!(DetectionFindingBuilder);
+impl_builder_setters!(DetectionFindingBuilder, no_status);
 
 #[cfg(test)]
 mod tests {

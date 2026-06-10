@@ -9,12 +9,13 @@ pub use openshell_driver_docker::DockerComputeConfig;
 pub use vm::VmComputeConfig;
 
 use crate::grpc::policy::SANDBOX_SETTINGS_OBJECT_TYPE;
-use crate::persistence::{ObjectId, ObjectName, ObjectRecord, ObjectType, Store};
+use crate::persistence::{ObjectId, ObjectName, ObjectRecord, ObjectType, Store, WriteCondition};
 use crate::sandbox_index::SandboxIndex;
 use crate::sandbox_watch::SandboxWatchBus;
 use crate::supervisor_session::SupervisorSessionRegistry;
 use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
+use openshell_core::ComputeDriverKind;
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, DeleteSandboxRequest, DriverCondition, DriverPlatformEvent,
     DriverResourceRequirements, DriverSandbox, DriverSandboxSpec, DriverSandboxStatus,
@@ -36,6 +37,7 @@ use openshell_driver_podman::{
 };
 use prost::Message;
 use std::fmt;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -218,6 +220,7 @@ impl ComputeDriver for RemoteComputeDriver {
 #[derive(Clone)]
 pub struct ComputeRuntime {
     driver: SharedComputeDriver,
+    driver_kind: Option<ComputeDriverKind>,
     shutdown_cleanup: Option<Arc<dyn ShutdownCleanup>>,
     startup_resume: Option<Arc<dyn StartupResume>>,
     _driver_process: Option<Arc<ManagedDriverProcess>>,
@@ -228,6 +231,7 @@ pub struct ComputeRuntime {
     tracing_log_bus: TracingLogBus,
     supervisor_sessions: Arc<SupervisorSessionRegistry>,
     sync_lock: Arc<Mutex<()>>,
+    gateway_bind_addresses: Vec<SocketAddr>,
 }
 
 impl fmt::Debug for ComputeRuntime {
@@ -239,6 +243,7 @@ impl fmt::Debug for ComputeRuntime {
 impl ComputeRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn from_driver(
+        driver_kind: ComputeDriverKind,
         driver: SharedComputeDriver,
         shutdown_cleanup: Option<Arc<dyn ShutdownCleanup>>,
         startup_resume: Option<Arc<dyn StartupResume>>,
@@ -249,6 +254,7 @@ impl ComputeRuntime {
         tracing_log_bus: TracingLogBus,
         supervisor_sessions: Arc<SupervisorSessionRegistry>,
         _allows_loopback_endpoints: bool,
+        gateway_bind_addresses: Vec<SocketAddr>,
     ) -> Result<Self, ComputeError> {
         let default_image = driver
             .get_capabilities(Request::new(GetCapabilitiesRequest {}))
@@ -258,6 +264,7 @@ impl ComputeRuntime {
             .default_image;
         Ok(Self {
             driver,
+            driver_kind: Some(driver_kind),
             shutdown_cleanup,
             startup_resume,
             _driver_process: driver_process,
@@ -268,7 +275,18 @@ impl ComputeRuntime {
             tracing_log_bus,
             supervisor_sessions,
             sync_lock: Arc::new(Mutex::new(())),
+            gateway_bind_addresses,
         })
+    }
+
+    /// Serializes sandbox object read-modify-write operations within this
+    /// gateway process.
+    ///
+    /// This is a temporary single-gateway guard for full-object sandbox writes.
+    /// It is not HA-safe; replace it with DB-backed CAS/resource-version writes
+    /// tracked by #1255 before enabling multiple gateway writers.
+    pub(crate) async fn sandbox_sync_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.sync_lock.clone().lock_owned().await
     }
 
     pub async fn new_docker(
@@ -285,10 +303,12 @@ impl ComputeRuntime {
                 .await
                 .map_err(|err| ComputeError::Message(err.to_string()))?,
         );
+        let gateway_bind_addresses = driver.gateway_bind_addresses();
         let shutdown_cleanup: Arc<dyn ShutdownCleanup> = driver.clone();
         let startup_resume: Arc<dyn StartupResume> = driver.clone();
         let driver: SharedComputeDriver = driver;
         Self::from_driver(
+            ComputeDriverKind::Docker,
             driver,
             Some(shutdown_cleanup),
             Some(startup_resume),
@@ -299,6 +319,7 @@ impl ComputeRuntime {
             tracing_log_bus,
             supervisor_sessions,
             true,
+            gateway_bind_addresses,
         )
         .await
     }
@@ -316,6 +337,7 @@ impl ComputeRuntime {
             .map_err(|err| ComputeError::Message(err.to_string()))?;
         let driver: SharedComputeDriver = Arc::new(ComputeDriverService::new(driver));
         Self::from_driver(
+            ComputeDriverKind::Kubernetes,
             driver,
             None,
             None,
@@ -326,6 +348,7 @@ impl ComputeRuntime {
             tracing_log_bus,
             supervisor_sessions,
             false,
+            Vec::new(),
         )
         .await
     }
@@ -341,6 +364,7 @@ impl ComputeRuntime {
     ) -> Result<Self, ComputeError> {
         let driver: SharedComputeDriver = Arc::new(RemoteComputeDriver::new(channel));
         Self::from_driver(
+            ComputeDriverKind::Vm,
             driver,
             None,
             None,
@@ -351,6 +375,7 @@ impl ComputeRuntime {
             tracing_log_bus,
             supervisor_sessions,
             true,
+            Vec::new(),
         )
         .await
     }
@@ -368,6 +393,7 @@ impl ComputeRuntime {
             .map_err(|err| ComputeError::Message(err.to_string()))?;
         let driver: SharedComputeDriver = Arc::new(PodmanDriverService::new(driver));
         Self::from_driver(
+            ComputeDriverKind::Podman,
             driver,
             None,
             None,
@@ -378,6 +404,7 @@ impl ComputeRuntime {
             tracing_log_bus,
             supervisor_sessions,
             true,
+            Vec::new(),
         )
         .await
     }
@@ -387,8 +414,19 @@ impl ComputeRuntime {
         &self.default_image
     }
 
+    #[must_use]
+    pub fn driver_kind(&self) -> Option<ComputeDriverKind> {
+        self.driver_kind
+    }
+
+    #[must_use]
+    pub fn gateway_bind_addresses(&self) -> &[SocketAddr] {
+        &self.gateway_bind_addresses
+    }
+
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), Status> {
-        let driver_sandbox = driver_sandbox_from_public(sandbox);
+        let driver_sandbox =
+            driver_sandbox_from_public(sandbox, self.driver_kind).map_err(|status| *status)?;
         self.driver
             .validate_sandbox_create(Request::new(ValidateSandboxCreateRequest {
                 sandbox: Some(driver_sandbox),
@@ -397,26 +435,48 @@ impl ComputeRuntime {
             .map(|_| ())
     }
 
-    pub async fn create_sandbox(&self, sandbox: Sandbox) -> Result<Sandbox, Status> {
-        let existing = self
-            .store
-            .get_message_by_name::<Sandbox>(sandbox.object_name())
-            .await
-            .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?;
-        if existing.is_some() {
-            return Err(Status::already_exists(format!(
-                "sandbox '{}' already exists",
-                sandbox.object_name()
-            )));
-        }
+    pub async fn create_sandbox(
+        &self,
+        sandbox: Sandbox,
+        sandbox_token: Option<String>,
+    ) -> Result<Sandbox, Status> {
+        let sandbox_id = sandbox.object_id().to_string();
+        let mut driver_sandbox =
+            driver_sandbox_from_public(&sandbox, self.driver_kind).map_err(|status| *status)?;
 
+        // Create with MustCreate condition to prevent duplicate creation race
         self.sandbox_index.update_from_sandbox(&sandbox);
-        self.store
-            .put_message(&sandbox)
+        let mut sandbox = sandbox;
+        let result = self
+            .store
+            .put_if(
+                Sandbox::object_type(),
+                &sandbox_id,
+                sandbox.object_name(),
+                &sandbox.encode_to_vec(),
+                None,
+                WriteCondition::MustCreate,
+            )
             .await
-            .map_err(|e| Status::internal(format!("persist sandbox failed: {e}")))?;
+            .map_err(|e| {
+                if matches!(
+                    e,
+                    crate::persistence::PersistenceError::UniqueViolation { .. }
+                ) {
+                    Status::already_exists(format!(
+                        "sandbox '{}' already exists",
+                        sandbox.object_name()
+                    ))
+                } else {
+                    Status::internal(format!("persist sandbox failed: {e}"))
+                }
+            })?;
 
-        let driver_sandbox = driver_sandbox_from_public(&sandbox);
+        if let Some(token) = sandbox_token
+            && let Some(spec) = driver_sandbox.spec.as_mut()
+        {
+            spec.sandbox_token = token;
+        }
         match self
             .driver
             .create_sandbox(Request::new(CreateSandboxRequest {
@@ -426,6 +486,9 @@ impl ComputeRuntime {
         {
             Ok(_) => {
                 self.sandbox_watch_bus.notify(sandbox.object_id());
+                if let Some(metadata) = sandbox.metadata.as_mut() {
+                    metadata.resource_version = result.resource_version;
+                }
                 Ok(sandbox)
             }
             Err(status) if status.code() == Code::AlreadyExists => {
@@ -459,32 +522,42 @@ impl ComputeRuntime {
     }
 
     pub async fn delete_sandbox(&self, name: &str) -> Result<bool, Status> {
+        let _guard = self.sync_lock.lock().await;
+
+        // Resolve sandbox ID from name
         let sandbox = self
             .store
             .get_message_by_name::<Sandbox>(name)
             .await
             .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?;
 
-        let Some(mut sandbox) = sandbox else {
+        let Some(sandbox) = sandbox else {
             return Err(Status::not_found("sandbox not found"));
         };
 
         let id = sandbox.object_id().to_string();
-        sandbox.phase = SandboxPhase::Deleting as i32;
-        self.store
-            .put_message(&sandbox)
+
+        // Use CAS to set phase to Deleting
+        // TODO: Accept expected_version from DeleteSandboxRequest for proper client-driven CAS
+        let sandbox = self
+            .store
+            .update_message_cas::<Sandbox, _>(&id, 0, |s| {
+                s.set_phase(SandboxPhase::Deleting as i32);
+            })
             .await
-            .map_err(|e| Status::internal(format!("persist sandbox failed: {e}")))?;
+            .map_err(|e| {
+                crate::grpc::persistence_error_to_status(e, "set sandbox phase to Deleting")
+            })?;
+
         self.sandbox_index.update_from_sandbox(&sandbox);
         self.sandbox_watch_bus.notify(&id);
         self.cleanup_sandbox_owned_records(&sandbox).await;
 
-        let driver_sandbox = driver_sandbox_from_public(&sandbox);
         let deleted = self
             .driver
             .delete_sandbox(Request::new(DeleteSandboxRequest {
-                sandbox_id: driver_sandbox.id,
-                sandbox_name: driver_sandbox.name,
+                sandbox_id: sandbox.object_id().to_string(),
+                sandbox_name: sandbox.object_name().to_string(),
             }))
             .await
             .map(|response| response.into_inner().deleted)
@@ -551,7 +624,7 @@ impl ComputeRuntime {
                 }
             };
 
-            let phase = SandboxPhase::try_from(sandbox.phase).unwrap_or(SandboxPhase::Unknown);
+            let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
             if !sandbox_phase_should_be_running(phase) {
                 continue;
             }
@@ -619,30 +692,40 @@ impl ComputeRuntime {
 
     async fn mark_sandbox_error(&self, sandbox: &Sandbox, reason: &str, message: &str) {
         let _guard = self.sync_lock.lock().await;
-        let mut updated = sandbox.clone();
-        updated.phase = SandboxPhase::Error as i32;
-        let updated_name = updated.object_name().to_string();
-        upsert_ready_condition(
-            &mut updated.status,
-            &updated_name,
-            SandboxCondition {
-                r#type: "Ready".to_string(),
-                status: "False".to_string(),
-                reason: reason.to_string(),
-                message: message.to_string(),
-                last_transition_time: String::new(),
-            },
-        );
-        self.sandbox_index.update_from_sandbox(&updated);
-        if let Err(err) = self.store.put_message(&updated).await {
-            warn!(
-                sandbox_id = %sandbox.object_id(),
-                error = %err,
-                "Failed to persist sandbox error state during startup resume"
-            );
-            return;
+        let sandbox_id = sandbox.object_id().to_string();
+        let reason = reason.to_string();
+        let message = message.to_string();
+        match self
+            .store
+            .update_message_cas::<Sandbox, _>(&sandbox_id, 0, |s| {
+                s.set_phase(SandboxPhase::Error as i32);
+                let name = s.object_name().to_string();
+                upsert_ready_condition(
+                    &mut s.status,
+                    &name,
+                    SandboxCondition {
+                        r#type: "Ready".to_string(),
+                        status: "False".to_string(),
+                        reason: reason.clone(),
+                        message: message.clone(),
+                        last_transition_time: String::new(),
+                    },
+                );
+            })
+            .await
+        {
+            Ok(updated) => {
+                self.sandbox_index.update_from_sandbox(&updated);
+                self.sandbox_watch_bus.notify(&sandbox_id);
+            }
+            Err(err) => {
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    error = %err,
+                    "Failed to persist sandbox error state during startup resume"
+                );
+            }
         }
-        self.sandbox_watch_bus.notify(sandbox.object_id());
     }
 
     async fn watch_loop(self: Arc<Self>) {
@@ -693,7 +776,7 @@ impl ComputeRuntime {
     }
 
     async fn reconcile_store_with_backend(&self, grace_period: Duration) -> Result<(), String> {
-        let sweep_started_at_ms = current_time_ms();
+        let sweep_started_at_ms = openshell_core::time::now_ms();
         let backend_sandboxes = self
             .driver
             .list_sandboxes(Request::new(ListSandboxesRequest {}))
@@ -787,86 +870,155 @@ impl ComputeRuntime {
             .as_ref()
             .map(decode_sandbox_record)
             .transpose()?;
-        let previous = existing.clone();
 
-        let mut status = incoming.status.as_ref().map(public_status_from_driver);
-        rewrite_user_facing_conditions(
-            &mut status,
-            existing.as_ref().and_then(|sandbox| sandbox.spec.as_ref()),
-        );
+        // If no existing record, create initial sandbox (first watch event for this sandbox)
+        if existing.is_none() {
+            use crate::persistence::WriteCondition;
+            let now_ms = openshell_core::time::now_ms();
 
-        let session_connected = self.supervisor_sessions.has_session(&incoming.id);
-        let mut phase = derive_phase(incoming.status.as_ref());
-        let mut sandbox = existing.unwrap_or_else(|| {
-            use crate::persistence::current_time_ms;
-            let now_ms = current_time_ms().unwrap_or(0);
-            Sandbox {
+            let session_connected = self.supervisor_sessions.has_session(&incoming.id);
+            let mut phase = derive_phase(incoming.status.as_ref());
+            let sandbox_name = incoming.name.clone();
+
+            let supervisor_promoted = session_connected
+                && matches!(phase, SandboxPhase::Provisioning | SandboxPhase::Unknown);
+            if supervisor_promoted {
+                phase = SandboxPhase::Ready;
+            }
+
+            let mut status = incoming
+                .status
+                .as_ref()
+                .map(|s| public_status_from_driver(s, phase, 0));
+            rewrite_user_facing_conditions(&mut status, None);
+            if supervisor_promoted {
+                ensure_supervisor_ready_status(&mut status, &sandbox_name);
+            }
+            let mut sandbox = Sandbox {
                 metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
                     id: incoming.id.clone(),
-                    name: incoming.name.clone(),
+                    name: sandbox_name,
                     created_at_ms: now_ms,
                     labels: std::collections::HashMap::new(),
+                    resource_version: 0,
                 }),
                 spec: None,
-                status: None,
-                phase: SandboxPhase::Unknown as i32,
-                current_policy_version: 0,
-            }
-        });
+                status,
+            };
+            sandbox.set_phase(phase as i32);
 
-        if session_connected && matches!(phase, SandboxPhase::Provisioning | SandboxPhase::Unknown)
-        {
-            ensure_supervisor_ready_status(&mut status, sandbox.object_name());
-            phase = SandboxPhase::Ready;
-        }
+            self.store
+                .put_if(
+                    Sandbox::object_type(),
+                    &incoming.id,
+                    sandbox.object_name(),
+                    &sandbox.encode_to_vec(),
+                    None,
+                    WriteCondition::MustCreate,
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::persistence::PersistenceError::Conflict {
+                        current_resource_version,
+                    } => format!(
+                        "concurrent modification detected during sandbox creation (current resource_version: {})",
+                        current_resource_version
+                            .map_or_else(|| "unknown".to_string(), |v| v.to_string())
+                    ),
+                    other => other.to_string(),
+                })?;
 
-        let old_phase = SandboxPhase::try_from(sandbox.phase).unwrap_or(SandboxPhase::Unknown);
-        if old_phase != phase {
-            info!(
-                sandbox_id = %incoming.id,
-                sandbox_name = %incoming.name,
-                old_phase = ?old_phase,
-                new_phase = ?phase,
-                "Sandbox phase changed"
-            );
-        }
-
-        if phase == SandboxPhase::Error
-            && let Some(ref status) = status
-        {
-            for condition in &status.conditions {
-                if condition.r#type == "Ready"
-                    && condition.status.eq_ignore_ascii_case("false")
-                    && is_terminal_failure_reason(&condition.reason)
-                {
-                    warn!(
-                        sandbox_id = %incoming.id,
-                        sandbox_name = %incoming.name,
-                        reason = %condition.reason,
-                        message = %condition.message,
-                        "Sandbox failed to become ready"
-                    );
-                }
-            }
-        }
-
-        // Update metadata fields
-        if let Some(metadata) = sandbox.metadata.as_mut() {
-            metadata.name = incoming.name;
-        }
-        // Note: namespace field removed from public Sandbox API - it remains internal to DriverSandbox
-        sandbox.status = status;
-        sandbox.phase = phase as i32;
-
-        if previous.as_ref() == Some(&sandbox) {
+            self.sandbox_index.update_from_sandbox(&sandbox);
+            self.sandbox_watch_bus.notify(sandbox.object_id());
             return Ok(());
         }
 
-        self.sandbox_index.update_from_sandbox(&sandbox);
-        self.store
-            .put_message(&sandbox)
+        // Single-attempt CAS: on conflict, the next watch event will naturally retry
+        let session_connected = self.supervisor_sessions.has_session(&incoming.id);
+        let sandbox_name = incoming.name.clone();
+
+        let sandbox = self
+            .store
+            .update_message_cas::<Sandbox, _>(&incoming.id, 0, |sandbox| {
+                let old_phase =
+                    SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+                let mut phase = incoming
+                    .status
+                    .as_ref()
+                    .map_or(old_phase, |status| derive_phase(Some(status)));
+                let supervisor_promoted = session_connected
+                    && matches!(phase, SandboxPhase::Provisioning | SandboxPhase::Unknown);
+                if supervisor_promoted {
+                    phase = SandboxPhase::Ready;
+                }
+
+                let cpv = sandbox.current_policy_version();
+                let mut status = incoming
+                    .status
+                    .as_ref()
+                    .map(|s| public_status_from_driver(s, phase, cpv))
+                    .or_else(|| sandbox.status.clone());
+                rewrite_user_facing_conditions(&mut status, sandbox.spec.as_ref());
+                if supervisor_promoted {
+                    ensure_supervisor_ready_status(&mut status, &sandbox_name);
+                }
+
+                if let Some(s) = status.as_mut()
+                    && s.sandbox_name.is_empty()
+                {
+                    s.sandbox_name.clone_from(&sandbox_name);
+                }
+
+                if old_phase != phase {
+                    info!(
+                        sandbox_id = %incoming.id,
+                        sandbox_name = %sandbox_name,
+                        old_phase = ?old_phase,
+                        new_phase = ?phase,
+                        "Sandbox phase changed"
+                    );
+                }
+
+                if phase == SandboxPhase::Error
+                    && let Some(ref status) = status
+                {
+                    for condition in &status.conditions {
+                        if condition.r#type == "Ready"
+                            && condition.status.eq_ignore_ascii_case("false")
+                            && is_terminal_failure_reason(&condition.reason)
+                        {
+                            warn!(
+                                sandbox_id = %incoming.id,
+                                sandbox_name = %sandbox_name,
+                                reason = %condition.reason,
+                                message = %condition.message,
+                                "Sandbox failed to become ready"
+                            );
+                        }
+                    }
+                }
+
+                // Update metadata fields
+                if let Some(metadata) = sandbox.metadata.as_mut() {
+                    metadata.name.clone_from(&sandbox_name);
+                }
+                sandbox.status = status;
+                sandbox.set_phase(phase as i32);
+                sandbox.set_current_policy_version(cpv);
+            })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                crate::persistence::PersistenceError::Conflict {
+                    current_resource_version,
+                } => format!(
+                    "concurrent modification detected during sandbox reconciliation (current resource_version: {})",
+                    current_resource_version
+                        .map_or_else(|| "unknown".to_string(), |v| v.to_string())
+                ),
+                other => other.to_string(),
+            })?;
+
+        self.sandbox_index.update_from_sandbox(&sandbox);
         self.sandbox_watch_bus.notify(sandbox.object_id());
         Ok(())
     }
@@ -885,38 +1037,51 @@ impl ComputeRuntime {
         connected: bool,
     ) -> Result<(), String> {
         let _guard = self.sync_lock.lock().await;
-        let Some(record) = self
+
+        // Use CAS to update sandbox phase based on supervisor session state
+        let result = self
             .store
-            .get(Sandbox::object_type(), sandbox_id)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(());
+            .update_message_cas::<Sandbox, _>(sandbox_id, 0, |sandbox| {
+                let current_phase =
+                    SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
+
+                // Skip if sandbox is in terminal state
+                if current_phase == SandboxPhase::Deleting || current_phase == SandboxPhase::Error {
+                    return;
+                }
+
+                let sandbox_name = sandbox.object_name().to_string();
+                if connected {
+                    ensure_supervisor_ready_status(&mut sandbox.status, &sandbox_name);
+                    sandbox.set_phase(SandboxPhase::Ready as i32);
+                } else if current_phase == SandboxPhase::Ready {
+                    ensure_supervisor_not_ready_status(&mut sandbox.status, &sandbox_name);
+                    sandbox.set_phase(SandboxPhase::Provisioning as i32);
+                }
+            })
+            .await;
+
+        // Handle not found gracefully (sandbox may have been deleted)
+        let sandbox = match result {
+            Ok(s) => s,
+            Err(crate::persistence::PersistenceError::Database(ref msg))
+                if msg.contains("not found") =>
+            {
+                return Ok(());
+            }
+            Err(crate::persistence::PersistenceError::Conflict {
+                current_resource_version,
+            }) => {
+                return Err(format!(
+                    "concurrent modification detected (current resource_version: {})",
+                    current_resource_version
+                        .map_or_else(|| "unknown".to_string(), |v| v.to_string())
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
         };
 
-        let mut sandbox = decode_sandbox_record(&record)?;
-        let current_phase = SandboxPhase::try_from(sandbox.phase).unwrap_or(SandboxPhase::Unknown);
-
-        if current_phase == SandboxPhase::Deleting || current_phase == SandboxPhase::Error {
-            return Ok(());
-        }
-
-        let sandbox_name = sandbox.object_name().to_string();
-        if connected {
-            ensure_supervisor_ready_status(&mut sandbox.status, &sandbox_name);
-            sandbox.phase = SandboxPhase::Ready as i32;
-        } else if current_phase == SandboxPhase::Ready {
-            ensure_supervisor_not_ready_status(&mut sandbox.status, &sandbox_name);
-            sandbox.phase = SandboxPhase::Provisioning as i32;
-        } else {
-            return Ok(());
-        }
-
         self.sandbox_index.update_from_sandbox(&sandbox);
-        self.store
-            .put_message(&sandbox)
-            .await
-            .map_err(|e| e.to_string())?;
         self.sandbox_watch_bus.notify(sandbox_id);
         Ok(())
     }
@@ -949,6 +1114,20 @@ impl ComputeRuntime {
 
     async fn cleanup_sandbox_owned_records(&self, sandbox: &Sandbox) {
         self.cleanup_sandbox_ssh_sessions(sandbox.object_id()).await;
+
+        if let Err(e) = crate::inference::delete_sandbox_inference_config(
+            self.store.as_ref(),
+            sandbox.object_id(),
+        )
+        .await
+        {
+            warn!(
+                sandbox_id = %sandbox.object_id(),
+                sandbox_name = %sandbox.object_name(),
+                error = %e,
+                "Failed to delete sandbox inference config during cleanup"
+            );
+        }
 
         if let Err(e) = self
             .store
@@ -1042,7 +1221,7 @@ impl ComputeRuntime {
         }
 
         let sandbox = decode_sandbox_record(&current_record)?;
-        let age_ms = current_time_ms().saturating_sub(current_record.created_at_ms);
+        let age_ms = openshell_core::time::now_ms().saturating_sub(current_record.created_at_ms);
         if age_ms < grace_ms {
             return Ok(());
         }
@@ -1085,40 +1264,75 @@ impl ComputeRuntime {
     }
 }
 
-fn driver_sandbox_from_public(sandbox: &Sandbox) -> DriverSandbox {
-    DriverSandbox {
+fn driver_sandbox_from_public(
+    sandbox: &Sandbox,
+    driver_kind: Option<ComputeDriverKind>,
+) -> Result<DriverSandbox, Box<Status>> {
+    Ok(DriverSandbox {
         id: sandbox.object_id().to_string(),
         name: sandbox.object_name().to_string(),
         namespace: String::new(), // Namespace is set by the driver based on its config
-        spec: sandbox.spec.as_ref().map(driver_sandbox_spec_from_public),
-        status: sandbox
-            .status
+        spec: sandbox
+            .spec
             .as_ref()
-            .map(|status| driver_status_from_public(status, sandbox.phase)),
-    }
+            .map(|spec| driver_sandbox_spec_from_public(spec, driver_kind))
+            .transpose()?,
+        status: sandbox.status.as_ref().map(driver_status_from_public),
+    })
 }
 
-fn driver_sandbox_spec_from_public(spec: &SandboxSpec) -> DriverSandboxSpec {
-    DriverSandboxSpec {
+fn driver_sandbox_spec_from_public(
+    spec: &SandboxSpec,
+    driver_kind: Option<ComputeDriverKind>,
+) -> Result<DriverSandboxSpec, Box<Status>> {
+    Ok(DriverSandboxSpec {
         log_level: spec.log_level.clone(),
         environment: spec.environment.clone(),
         template: spec
             .template
             .as_ref()
-            .map(driver_sandbox_template_from_public),
+            .map(|template| driver_sandbox_template_from_public(template, driver_kind))
+            .transpose()?,
         gpu: spec.gpu,
         gpu_device: spec.gpu_device.clone(),
-    }
+        sandbox_token: String::new(),
+    })
 }
 
-fn driver_sandbox_template_from_public(template: &SandboxTemplate) -> DriverSandboxTemplate {
-    DriverSandboxTemplate {
+fn driver_sandbox_template_from_public(
+    template: &SandboxTemplate,
+    driver_kind: Option<ComputeDriverKind>,
+) -> Result<DriverSandboxTemplate, Box<Status>> {
+    Ok(DriverSandboxTemplate {
         image: template.image.clone(),
         agent_socket_path: template.agent_socket.clone(),
         labels: template.labels.clone(),
         environment: template.environment.clone(),
         resources: extract_typed_resources(&template.resources),
         platform_config: build_platform_config(template),
+        driver_config: select_driver_config(&template.driver_config, driver_kind)?,
+    })
+}
+
+fn select_driver_config(
+    config: &Option<prost_types::Struct>,
+    driver_kind: Option<ComputeDriverKind>,
+) -> Result<Option<prost_types::Struct>, Box<Status>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let Some(driver_kind) = driver_kind else {
+        return Ok(None);
+    };
+    let driver_name = driver_kind.as_str();
+    let Some(value) = config.fields.get(driver_name) else {
+        return Ok(None);
+    };
+    match value.kind.as_ref() {
+        Some(prost_types::value::Kind::StructValue(inner)) => Ok(Some(inner.clone())),
+        _ => Err(Box::new(Status::invalid_argument(format!(
+            "template.driver_config.{driver_name} must be an object"
+        )))),
     }
 }
 
@@ -1216,6 +1430,19 @@ fn build_platform_config(template: &SandboxTemplate) -> Option<prost_types::Stru
         );
     }
 
+    // Invert: the public API uses `user_namespaces: true` (positive sense)
+    // while the K8s driver expects `host_users: false` (K8s convention).
+    // The driver inverts this back via `!host_users` to resolve the final
+    // pod-level `hostUsers` field.
+    if let Some(user_ns) = template.user_namespaces {
+        fields.insert(
+            "host_users".to_string(),
+            Value {
+                kind: Some(Kind::BoolValue(!user_ns)),
+            },
+        );
+    }
+
     // Pass through any resource fields that do not map to the typed
     // DriverResourceRequirements so platform-specific drivers can still see
     // custom resources such as GPU limits.
@@ -1287,7 +1514,7 @@ fn build_platform_resources_config(
     }
 }
 
-fn driver_status_from_public(status: &SandboxStatus, phase: i32) -> DriverSandboxStatus {
+fn driver_status_from_public(status: &SandboxStatus) -> DriverSandboxStatus {
     DriverSandboxStatus {
         sandbox_name: status.sandbox_name.clone(),
         instance_id: status.agent_pod.clone(),
@@ -1298,7 +1525,7 @@ fn driver_status_from_public(status: &SandboxStatus, phase: i32) -> DriverSandbo
             .iter()
             .map(driver_condition_from_public)
             .collect(),
-        deleting: SandboxPhase::try_from(phase) == Ok(SandboxPhase::Deleting),
+        deleting: SandboxPhase::try_from(status.phase) == Ok(SandboxPhase::Deleting),
     }
 }
 
@@ -1326,20 +1553,15 @@ fn compute_error_from_status(status: Status) -> ComputeError {
     }
 }
 
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
-}
-
 fn decode_sandbox_record(record: &ObjectRecord) -> Result<Sandbox, String> {
     Sandbox::decode(record.payload.as_slice()).map_err(|e| e.to_string())
 }
 
-fn public_status_from_driver(status: &DriverSandboxStatus) -> SandboxStatus {
+fn public_status_from_driver(
+    status: &DriverSandboxStatus,
+    phase: SandboxPhase,
+    current_policy_version: u32,
+) -> SandboxStatus {
     SandboxStatus {
         sandbox_name: status.sandbox_name.clone(),
         agent_pod: status.instance_id.clone(),
@@ -1350,6 +1572,8 @@ fn public_status_from_driver(status: &DriverSandboxStatus) -> SandboxStatus {
             .iter()
             .map(public_condition_from_driver)
             .collect(),
+        phase: phase as i32,
+        current_policy_version,
     }
 }
 
@@ -1388,10 +1612,7 @@ fn upsert_ready_condition(
 ) {
     let status = status.get_or_insert_with(|| SandboxStatus {
         sandbox_name: sandbox_name.to_string(),
-        agent_pod: String::new(),
-        agent_fd: String::new(),
-        sandbox_fd: String::new(),
-        conditions: Vec::new(),
+        ..Default::default()
     });
 
     if let Some(existing) = status
@@ -1474,11 +1695,16 @@ fn rewrite_user_facing_conditions(status: &mut Option<SandboxStatus>, spec: Opti
 /// Phases for which a sandbox should have a running compute resource.
 /// `Deleting` and `Error` are intentionally excluded: deletion is in
 /// progress, or the sandbox has already failed and should not be
-/// silently revived.
+/// silently revived. `Unspecified` is included because it is the proto
+/// default value; persisted rows with that value should be reconciled
+/// from the live driver state rather than skipped forever.
 fn sandbox_phase_should_be_running(phase: SandboxPhase) -> bool {
     matches!(
         phase,
-        SandboxPhase::Provisioning | SandboxPhase::Ready | SandboxPhase::Unknown
+        SandboxPhase::Unspecified
+            | SandboxPhase::Provisioning
+            | SandboxPhase::Ready
+            | SandboxPhase::Unknown
     )
 }
 
@@ -1489,6 +1715,7 @@ fn is_terminal_failure_reason(reason: &str) -> bool {
         "dependenciesnotready",
         "starting",
         "containerstarting",
+        "containercreated",
         "healthcheckstarting",
         "inspectfailed",
     ];
@@ -1514,8 +1741,6 @@ impl ComputeDriver for NoopTestDriver {
                 driver_name: "noop-test-driver".to_string(),
                 driver_version: "test".to_string(),
                 default_image: "openshell/sandbox:test".to_string(),
-                supports_gpu: false,
-                gpu_count: 0,
             },
         ))
     }
@@ -1594,6 +1819,7 @@ impl ComputeDriver for NoopTestDriver {
 pub async fn new_test_runtime(store: Arc<Store>) -> ComputeRuntime {
     ComputeRuntime {
         driver: Arc::new(NoopTestDriver),
+        driver_kind: None,
         shutdown_cleanup: None,
         startup_resume: None,
         _driver_process: None,
@@ -1604,6 +1830,7 @@ pub async fn new_test_runtime(store: Arc<Store>) -> ComputeRuntime {
         tracing_log_bus: TracingLogBus::new(),
         supervisor_sessions: Arc::new(SupervisorSessionRegistry::new()),
         sync_lock: Arc::new(Mutex::new(())),
+        gateway_bind_addresses: Vec::new(),
     }
 }
 
@@ -1644,6 +1871,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn select_driver_config_forwards_only_matching_driver_block() {
+        let config = prost_types::Struct {
+            fields: [
+                (
+                    "kubernetes".to_string(),
+                    struct_value([("node", string_value("gpu"))]),
+                ),
+                (
+                    "docker".to_string(),
+                    struct_value([("network_mode", string_value("bridge"))]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let selected =
+            select_driver_config(&Some(config), Some(ComputeDriverKind::Kubernetes)).unwrap();
+        let selected = selected.expect("kubernetes config should be selected");
+
+        assert!(selected.fields.contains_key("node"));
+        assert!(!selected.fields.contains_key("network_mode"));
+    }
+
+    #[test]
+    fn select_driver_config_ignores_non_matching_driver_blocks() {
+        let config = prost_types::Struct {
+            fields: std::iter::once((
+                "docker".to_string(),
+                struct_value([("network_mode", string_value("bridge"))]),
+            ))
+            .collect(),
+        };
+
+        let selected =
+            select_driver_config(&Some(config), Some(ComputeDriverKind::Kubernetes)).unwrap();
+
+        assert!(selected.is_none());
+    }
+
+    #[test]
+    fn select_driver_config_rejects_non_object_matching_driver_block() {
+        let config = prost_types::Struct {
+            fields: std::iter::once(("kubernetes".to_string(), string_value("not-an-object")))
+                .collect(),
+        };
+
+        let err =
+            select_driver_config(&Some(config), Some(ComputeDriverKind::Kubernetes)).unwrap_err();
+
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("template.driver_config.kubernetes"));
+    }
+
     #[derive(Debug, Default)]
     struct TestDriver {
         listed_sandboxes: Vec<DriverSandbox>,
@@ -1662,8 +1944,6 @@ mod tests {
                 driver_name: "test-driver".to_string(),
                 driver_version: "test".to_string(),
                 default_image: "openshell/sandbox:test".to_string(),
-                supports_gpu: true,
-                gpu_count: 0,
             }))
         }
 
@@ -1760,6 +2040,7 @@ mod tests {
         let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
         ComputeRuntime {
             driver,
+            driver_kind: None,
             shutdown_cleanup: None,
             startup_resume,
             _driver_process: None,
@@ -1770,6 +2051,7 @@ mod tests {
             tracing_log_bus: TracingLogBus::new(),
             supervisor_sessions: Arc::new(SupervisorSessionRegistry::new()),
             sync_lock: Arc::new(Mutex::new(())),
+            gateway_bind_addresses: Vec::new(),
         }
     }
 
@@ -1785,16 +2067,18 @@ mod tests {
     }
 
     fn sandbox_record(id: &str, name: &str, phase: SandboxPhase) -> Sandbox {
-        Sandbox {
+        let mut sandbox = Sandbox {
             metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
                 id: id.to_string(),
                 name: name.to_string(),
                 created_at_ms: 1_000_000,
                 labels: HashMap::new(),
+                resource_version: 0,
             }),
-            phase: phase as i32,
             ..Default::default()
-        }
+        };
+        sandbox.set_phase(phase as i32);
+        sandbox
     }
 
     fn ssh_session_record(id: &str, sandbox_id: &str) -> SshSession {
@@ -1804,6 +2088,7 @@ mod tests {
                 name: format!("session-{id}"),
                 created_at_ms: 1_000_000,
                 labels: HashMap::new(),
+                resource_version: 0,
             }),
             sandbox_id: sandbox_id.to_string(),
             token: format!("token-{id}"),
@@ -1867,6 +2152,10 @@ mod tests {
             ),
             ("dependenciesnotready", "lowercase also works"),
             ("Starting", "VM is starting"),
+            (
+                "ContainerCreated",
+                "Podman created the container before starting it",
+            ),
         ];
 
         for (reason, message) in transient_cases {
@@ -1904,6 +2193,10 @@ mod tests {
                 "Pod exists with phase: Pending; Service Exists",
             ),
             ("Starting", "VM is starting"),
+            (
+                "ContainerCreated",
+                "Container exists but has not started yet",
+            ),
         ];
 
         for (reason, message) in transient_conditions {
@@ -2064,8 +2357,6 @@ mod tests {
         let mut status = Some(SandboxStatus {
             sandbox_name: "test".to_string(),
             agent_pod: "test-pod".to_string(),
-            agent_fd: String::new(),
-            sandbox_fd: String::new(),
             conditions: vec![SandboxCondition {
                 r#type: "Ready".to_string(),
                 status: "False".to_string(),
@@ -2073,6 +2364,7 @@ mod tests {
                 message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.".to_string(),
                 last_transition_time: String::new(),
             }],
+            ..Default::default()
         });
 
         rewrite_user_facing_conditions(
@@ -2096,8 +2388,6 @@ mod tests {
         let mut status = Some(SandboxStatus {
             sandbox_name: "test".to_string(),
             agent_pod: "test-pod".to_string(),
-            agent_fd: String::new(),
-            sandbox_fd: String::new(),
             conditions: vec![SandboxCondition {
                 r#type: "Ready".to_string(),
                 status: "False".to_string(),
@@ -2105,6 +2395,7 @@ mod tests {
                 message: original.to_string(),
                 last_transition_time: String::new(),
             }],
+            ..Default::default()
         });
 
         rewrite_user_facing_conditions(
@@ -2168,9 +2459,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
         );
+    }
+
+    #[tokio::test]
+    async fn apply_sandbox_update_without_status_preserves_existing_status() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
+        sandbox.status = Some(SandboxStatus {
+            sandbox_name: "sandbox-a".to_string(),
+            conditions: vec![SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "True".to_string(),
+                reason: "DependenciesReady".to_string(),
+                message: "Pod is Ready".to_string(),
+                last_transition_time: String::new(),
+            }],
+            current_policy_version: 7,
+            ..Default::default()
+        });
+        sandbox.set_phase(SandboxPhase::Ready as i32);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        runtime
+            .apply_sandbox_update(DriverSandbox {
+                id: "sb-1".to_string(),
+                name: "sandbox-a".to_string(),
+                namespace: "default".to_string(),
+                spec: None,
+                status: None,
+            })
+            .await
+            .unwrap();
+
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            SandboxPhase::try_from(stored.phase()).unwrap(),
+            SandboxPhase::Ready
+        );
+        assert_eq!(stored.current_policy_version(), 7);
+        let ready = stored
+            .status
+            .as_ref()
+            .and_then(|status| {
+                status
+                    .conditions
+                    .iter()
+                    .find(|condition| condition.r#type == "Ready")
+            })
+            .unwrap();
+        assert_eq!(ready.status, "True");
+        assert_eq!(ready.reason, "DependenciesReady");
+        assert_eq!(ready.message, "Pod is Ready");
     }
 
     #[tokio::test]
@@ -2202,7 +2549,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
         );
         let ready = stored
@@ -2235,7 +2582,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
         );
     }
@@ -2246,9 +2593,6 @@ mod tests {
         let mut sandbox = sandbox_record("sb-1", "sandbox-a", SandboxPhase::Ready);
         sandbox.status = Some(SandboxStatus {
             sandbox_name: "sandbox-a".to_string(),
-            agent_pod: String::new(),
-            agent_fd: String::new(),
-            sandbox_fd: String::new(),
             conditions: vec![SandboxCondition {
                 r#type: "Ready".to_string(),
                 status: "True".to_string(),
@@ -2256,7 +2600,9 @@ mod tests {
                 message: "Supervisor session connected".to_string(),
                 last_transition_time: String::new(),
             }],
+            ..Default::default()
         });
+        sandbox.set_phase(SandboxPhase::Ready as i32);
         runtime.store.put_message(&sandbox).await.unwrap();
 
         runtime
@@ -2271,7 +2617,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Provisioning
         );
         let ready = stored
@@ -2357,7 +2703,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
         );
         assert!(stored.spec.as_ref().is_some_and(|spec| spec.gpu));
@@ -2450,7 +2796,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
         );
     }
@@ -2565,6 +2911,7 @@ mod tests {
             test_runtime_with_resume(Arc::new(TestDriver::default()), Some(resume.clone())).await;
 
         for (id, name, phase) in [
+            ("sb-unspecified", "unspecified", SandboxPhase::Unspecified),
             ("sb-prov", "prov", SandboxPhase::Provisioning),
             ("sb-ready", "ready", SandboxPhase::Ready),
             ("sb-unknown", "unknown", SandboxPhase::Unknown),
@@ -2590,6 +2937,7 @@ mod tests {
                 "sb-prov".to_string(),
                 "sb-ready".to_string(),
                 "sb-unknown".to_string(),
+                "sb-unspecified".to_string(),
             ]
         );
     }
@@ -2613,7 +2961,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Error
         );
         let ready = stored
@@ -2645,7 +2993,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Error
         );
         let ready = stored
@@ -2672,8 +3020,151 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            SandboxPhase::try_from(stored.phase).unwrap(),
+            SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Ready
+        );
+    }
+
+    #[test]
+    fn build_platform_config_inverts_user_namespaces_to_host_users() {
+        use prost_types::value::Kind;
+
+        // user_namespaces: true  → host_users: false
+        let mut template = SandboxTemplate {
+            user_namespaces: Some(true),
+            ..SandboxTemplate::default()
+        };
+        let config = build_platform_config(&template).expect("config should be Some");
+        let host_users = config
+            .fields
+            .get("host_users")
+            .expect("host_users must exist");
+        assert_eq!(
+            host_users.kind,
+            Some(Kind::BoolValue(false)),
+            "user_namespaces: true must produce host_users: false"
+        );
+
+        // user_namespaces: false → host_users: true
+        template.user_namespaces = Some(false);
+        let config = build_platform_config(&template).expect("config should be Some");
+        let host_users = config
+            .fields
+            .get("host_users")
+            .expect("host_users must exist");
+        assert_eq!(
+            host_users.kind,
+            Some(Kind::BoolValue(true)),
+            "user_namespaces: false must produce host_users: true"
+        );
+
+        // user_namespaces: None → host_users absent
+        template.user_namespaces = None;
+        let config = build_platform_config(&template);
+        assert!(
+            config.is_none() || !config.as_ref().unwrap().fields.contains_key("host_users"),
+            "unset user_namespaces must not produce host_users"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_returns_resource_version_one() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+
+        let mut sandbox = sandbox_record("sb-new", "test-sandbox", SandboxPhase::Provisioning);
+        // Clear metadata to simulate incoming request
+        sandbox.metadata = Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: "sb-new".to_string(),
+            name: "test-sandbox".to_string(),
+            created_at_ms: 1_000_000,
+            labels: HashMap::new(),
+            resource_version: 0,
+        });
+
+        let created = runtime.create_sandbox(sandbox, None).await.unwrap();
+
+        assert_eq!(
+            created.metadata.as_ref().unwrap().resource_version,
+            1,
+            "create_sandbox should return resource_version: 1 after insert"
+        );
+
+        // Verify database also has resource_version: 1
+        let created_id = created.metadata.as_ref().unwrap().id.clone();
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>(&created_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.metadata.as_ref().unwrap().resource_version,
+            1,
+            "database should have resource_version: 1 after create"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_sandbox_rejects_duplicate() {
+        let runtime = Arc::new(test_runtime(Arc::new(TestDriver::default())).await);
+
+        let sandbox = sandbox_record(
+            "sb-concurrent",
+            "test-concurrent",
+            SandboxPhase::Provisioning,
+        );
+
+        // Spawn two concurrent creation attempts for the same sandbox
+        let runtime1 = runtime.clone();
+        let sandbox1 = sandbox.clone();
+        let handle1 = tokio::spawn(async move { runtime1.create_sandbox(sandbox1, None).await });
+
+        let runtime2 = runtime.clone();
+        let sandbox2 = sandbox.clone();
+        let handle2 = tokio::spawn(async move { runtime2.create_sandbox(sandbox2, None).await });
+
+        // Wait for both to complete
+        let result1 = handle1.await.unwrap();
+        let result2 = handle2.await.unwrap();
+
+        // Exactly one should succeed, one should fail with AlreadyExists
+        let success_count = [&result1, &result2].iter().filter(|r| r.is_ok()).count();
+        let already_exists_count = [&result1, &result2]
+            .iter()
+            .filter(|r| {
+                r.as_ref()
+                    .err()
+                    .is_some_and(|e| e.code() == Code::AlreadyExists)
+            })
+            .count();
+
+        assert_eq!(
+            success_count, 1,
+            "exactly one creation should succeed, got results: {result1:?} {result2:?}"
+        );
+        assert_eq!(
+            already_exists_count, 1,
+            "exactly one creation should fail with AlreadyExists, got results: {result1:?} {result2:?}"
+        );
+
+        // Verify the successful sandbox can be retrieved by name
+        let created_sandbox = [result1, result2]
+            .into_iter()
+            .find_map(Result::ok)
+            .expect("should have one successful creation");
+        let retrieved = runtime
+            .store
+            .get_message_by_name::<Sandbox>("test-concurrent")
+            .await
+            .unwrap();
+        assert!(
+            retrieved.is_some(),
+            "created sandbox should be retrievable by name"
+        );
+        assert_eq!(
+            retrieved.unwrap().object_id(),
+            created_sandbox.object_id(),
+            "retrieved sandbox should match created sandbox"
         );
     }
 }

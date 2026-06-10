@@ -16,10 +16,13 @@ navigation:
   - folder: get-started/tutorials
     skip-slug: true
 - folder: sandboxes
-- folder: inference
-  title: "Inference Routing"
+  title: "Manage OpenShell"
+- folder: providers
+  title: "Providers"
 - folder: observability
   title: "Observability"
+- folder: kubernetes
+  title: "Kubernetes"
 - folder: reference
   title: "Reference"
 - folder: security

@@ -6,6 +6,7 @@
 use crate::child_env;
 use crate::policy::SandboxPolicy;
 use crate::process::drop_privileges;
+use crate::provider_credentials::ProviderCredentialState;
 use crate::sandbox;
 #[cfg(target_os = "linux")]
 use crate::{register_managed_child, unregister_managed_child};
@@ -105,7 +106,8 @@ pub async fn run_ssh_server(
     netns_fd: Option<RawFd>,
     proxy_url: Option<String>,
     ca_file_paths: Option<(PathBuf, PathBuf)>,
-    provider_env: HashMap<String, String>,
+    provider_credentials: ProviderCredentialState,
+    user_environment: HashMap<String, String>,
 ) -> Result<()> {
     let (listener, config, ca_paths) = match ssh_server_init(&listen_path, &ca_file_paths) {
         Ok(v) => {
@@ -129,7 +131,8 @@ pub async fn run_ssh_server(
         let workdir = workdir.clone();
         let proxy_url = proxy_url.clone();
         let ca_paths = ca_paths.clone();
-        let provider_env = provider_env.clone();
+        let provider_credentials = provider_credentials.clone();
+        let user_environment = user_environment.clone();
 
         tokio::spawn(async move {
             if let Err(err) = handle_connection(
@@ -140,7 +143,8 @@ pub async fn run_ssh_server(
                 netns_fd,
                 proxy_url,
                 ca_paths,
-                provider_env,
+                provider_credentials,
+                user_environment,
             )
             .await
             {
@@ -166,7 +170,8 @@ async fn handle_connection(
     netns_fd: Option<RawFd>,
     proxy_url: Option<String>,
     ca_file_paths: Option<Arc<(PathBuf, PathBuf)>>,
-    provider_env: HashMap<String, String>,
+    provider_credentials: ProviderCredentialState,
+    user_environment: HashMap<String, String>,
 ) -> Result<()> {
     // Access is gated by the Unix-socket filesystem permissions (root-only),
     // not by an application-level preface. The supervisor bridges the
@@ -188,7 +193,8 @@ async fn handle_connection(
         netns_fd,
         proxy_url,
         ca_file_paths,
-        provider_env,
+        provider_credentials,
+        user_environment,
     );
     russh::server::run_stream(config, stream, handler)
         .await
@@ -215,18 +221,21 @@ struct SshHandler {
     netns_fd: Option<RawFd>,
     proxy_url: Option<String>,
     ca_file_paths: Option<Arc<(PathBuf, PathBuf)>>,
-    provider_env: HashMap<String, String>,
+    provider_credentials: ProviderCredentialState,
+    user_environment: HashMap<String, String>,
     channels: HashMap<ChannelId, ChannelState>,
 }
 
 impl SshHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         policy: SandboxPolicy,
         workdir: Option<String>,
         netns_fd: Option<RawFd>,
         proxy_url: Option<String>,
         ca_file_paths: Option<Arc<(PathBuf, PathBuf)>>,
-        provider_env: HashMap<String, String>,
+        provider_credentials: ProviderCredentialState,
+        user_environment: HashMap<String, String>,
     ) -> Self {
         Self {
             policy,
@@ -234,7 +243,8 @@ impl SshHandler {
             netns_fd,
             proxy_url,
             ca_file_paths,
-            provider_env,
+            provider_credentials,
+            user_environment,
             channels: HashMap::new(),
         }
     }
@@ -456,7 +466,8 @@ impl russh::server::Handler for SshHandler {
                 self.netns_fd,
                 self.proxy_url.clone(),
                 self.ca_file_paths.clone(),
-                &self.provider_env,
+                &self.provider_credentials.snapshot().child_env,
+                &self.user_environment,
             )?;
             let state = self.channels.get_mut(&channel).ok_or_else(|| {
                 anyhow::anyhow!("subsystem_request on unknown channel {channel:?}")
@@ -533,6 +544,7 @@ impl SshHandler {
         handle: Handle,
         command: Option<String>,
     ) -> anyhow::Result<()> {
+        let provider_snapshot = self.provider_credentials.snapshot();
         let state = self
             .channels
             .get_mut(&channel)
@@ -550,7 +562,8 @@ impl SshHandler {
                 self.netns_fd,
                 self.proxy_url.clone(),
                 self.ca_file_paths.clone(),
-                &self.provider_env,
+                &provider_snapshot.child_env,
+                &self.user_environment,
             )?;
             state.pty_master = Some(pty_master);
             state.input_sender = Some(input_sender);
@@ -567,7 +580,8 @@ impl SshHandler {
                 self.netns_fd,
                 self.proxy_url.clone(),
                 self.ca_file_paths.clone(),
-                &self.provider_env,
+                &provider_snapshot.child_env,
+                &self.user_environment,
             )?;
             state.input_sender = Some(input_sender);
         }
@@ -588,7 +602,7 @@ impl SshHandler {
 /// the calling thread's network namespace permanently — a tokio blocking-pool
 /// thread could be reused for unrelated tasks and must not be contaminated.
 /// On non-Linux platforms (no network namespace support), we connect directly.
-async fn connect_in_netns(
+pub async fn connect_in_netns(
     addr: &str,
     netns_fd: Option<RawFd>,
 ) -> std::io::Result<tokio::net::TcpStream> {
@@ -666,6 +680,7 @@ fn session_user_and_home(policy: &SandboxPolicy) -> (String, String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_child_env(
     cmd: &mut Command,
     session_home: &str,
@@ -674,16 +689,23 @@ fn apply_child_env(
     proxy_url: Option<&str>,
     ca_file_paths: Option<&(PathBuf, PathBuf)>,
     provider_env: &HashMap<String, String>,
+    user_environment: &HashMap<String, String>,
 ) {
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
 
     cmd.env_clear()
-        .env("OPENSHELL_SANDBOX", "1")
+        .env(openshell_core::sandbox_env::SANDBOX, "1")
         .env("HOME", session_home)
         .env("USER", session_user)
         .env("SHELL", "/bin/bash")
         .env("PATH", &path)
         .env("TERM", term);
+
+    for (key, value) in user_environment {
+        if !key.starts_with("OPENSHELL_") {
+            cmd.env(key, value);
+        }
+    }
 
     if let Some(url) = proxy_url {
         for (key, value) in child_env::proxy_env_vars(url) {
@@ -714,6 +736,7 @@ fn spawn_pty_shell(
     proxy_url: Option<String>,
     ca_file_paths: Option<Arc<(PathBuf, PathBuf)>>,
     provider_env: &HashMap<String, String>,
+    user_environment: &HashMap<String, String>,
 ) -> anyhow::Result<(std::fs::File, mpsc::Sender<Vec<u8>>)> {
     let winsize = Winsize {
         ws_row: to_u16(pty.row_height.max(1)),
@@ -762,6 +785,7 @@ fn spawn_pty_shell(
         proxy_url.as_deref(),
         ca_file_paths.as_deref(),
         provider_env,
+        user_environment,
     );
     cmd.stdin(stdin).stdout(stdout).stderr(stderr);
 
@@ -877,6 +901,7 @@ fn spawn_pipe_exec(
     proxy_url: Option<String>,
     ca_file_paths: Option<Arc<(PathBuf, PathBuf)>>,
     provider_env: &HashMap<String, String>,
+    user_environment: &HashMap<String, String>,
 ) -> anyhow::Result<mpsc::Sender<Vec<u8>>> {
     let mut cmd = command.map_or_else(
         || {
@@ -907,6 +932,7 @@ fn spawn_pipe_exec(
         proxy_url.as_deref(),
         ca_file_paths.as_deref(),
         provider_env,
+        user_environment,
     );
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1487,7 +1513,7 @@ mod tests {
 
         // Skip if running as root: drop_privileges would try to switch to
         // "sandbox" which may not exist in the test environment.
-        if nix::unistd::geteuid().is_root() {
+        if rustix::process::geteuid().is_root() {
             return;
         }
 

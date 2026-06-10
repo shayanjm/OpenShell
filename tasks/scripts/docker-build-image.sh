@@ -43,7 +43,7 @@ required_prebuilt_binaries() {
 		gateway)
 			echo "openshell-gateway"
 			;;
-		supervisor|cluster|supervisor-output)
+		supervisor|supervisor-sideload|supervisor-output)
 			echo "openshell-sandbox"
 			;;
 	esac
@@ -55,7 +55,8 @@ missing_prebuilt_paths() {
 	local binary
 	local path
 
-	mapfile -t arches < <(prebuilt_arches)
+	local arches=()
+	while IFS= read -r _a; do arches+=("$_a"); done < <(prebuilt_arches)
 	read -r -a binaries <<< "$(required_prebuilt_binaries "${target}")"
 
 	for arch in "${arches[@]}"; do
@@ -75,7 +76,8 @@ ensure_prebuilt_binaries() {
 
 	if [[ -z "${CI:-}" && "${PREBUILT_AUTO_STAGE:-1}" != "0" ]]; then
 		echo "Staging prebuilt Rust binaries for Docker target '${target}'..."
-		mapfile -t arches < <(prebuilt_arches)
+		local arches=()
+		while IFS= read -r _a; do arches+=("$_a"); done < <(prebuilt_arches)
 		for arch in "${arches[@]}"; do
 			PREBUILT_ARCH="${arch}" "${SCRIPT_DIR}/stage-prebuilt-binaries.sh" "${target}"
 		done
@@ -90,44 +92,43 @@ ensure_prebuilt_binaries() {
 	fi
 }
 
-TARGET=${1:?"Usage: docker-build-image.sh <gateway|supervisor|cluster|supervisor-output> [extra-args...]"}
+TARGET=${1:?"Usage: docker-build-image.sh <gateway|supervisor|supervisor-output> [extra-args...]"}
 shift
-
-DOCKERFILE="deploy/docker/Dockerfile.images"
-if [[ ! -f "${DOCKERFILE}" ]]; then
-	echo "Error: Dockerfile not found: ${DOCKERFILE}" >&2
-	exit 1
-fi
 
 IS_FINAL_IMAGE=0
 IMAGE_NAME=""
 DOCKER_TARGET=""
+DOCKERFILE=""
 case "${TARGET}" in
   gateway)
     IS_FINAL_IMAGE=1
     IMAGE_NAME="openshell/gateway"
     DOCKER_TARGET="gateway"
+    DOCKERFILE="deploy/docker/Dockerfile.gateway"
     ;;
   supervisor)
     IS_FINAL_IMAGE=1
     IMAGE_NAME="openshell/supervisor"
     DOCKER_TARGET="supervisor"
-    ;;
-  cluster)
-    IS_FINAL_IMAGE=1
-    IMAGE_NAME="openshell/cluster"
-    DOCKER_TARGET="cluster"
+    DOCKERFILE="deploy/docker/Dockerfile.supervisor"
     ;;
   supervisor-output)
+    # Backward-compat alias: same as "supervisor".
     IS_FINAL_IMAGE=1
     IMAGE_NAME="openshell/supervisor"
-    DOCKER_TARGET="supervisor-output"
+    DOCKER_TARGET="supervisor"
+    DOCKERFILE="deploy/docker/Dockerfile.supervisor"
     ;;
   *)
     echo "Error: unsupported target '${TARGET}'" >&2
     exit 1
     ;;
 esac
+
+if [[ ! -f "${DOCKERFILE}" ]]; then
+	echo "Error: Dockerfile not found: ${DOCKERFILE}" >&2
+	exit 1
+fi
 
 if [[ -n "${IMAGE_REGISTRY:-}" && "${IS_FINAL_IMAGE}" == "1" ]]; then
 	IMAGE_NAME="${IMAGE_REGISTRY}/${IMAGE_NAME#openshell/}"
@@ -160,17 +161,6 @@ if [[ -z "${CI:-}" ]]; then
 	fi
 fi
 
-# The cluster image embeds the packaged Helm chart.
-if [[ "${TARGET}" == "cluster" ]]; then
-	mkdir -p deploy/docker/.build/charts
-	helm package deploy/helm/openshell -d deploy/docker/.build/charts/ >/dev/null
-fi
-
-K3S_ARGS=()
-if [[ "${TARGET}" == "cluster" && -n "${K3S_VERSION:-}" ]]; then
-	K3S_ARGS=(--build-arg "K3S_VERSION=${K3S_VERSION}")
-fi
-
 ensure_prebuilt_binaries "${TARGET}"
 
 TAG_ARGS=()
@@ -198,7 +188,6 @@ ce_build \
 	${BUILDER_ARGS[@]+"${BUILDER_ARGS[@]}"} \
 	${DOCKER_PLATFORM:+--platform ${DOCKER_PLATFORM}} \
 	${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
-	${K3S_ARGS[@]+"${K3S_ARGS[@]}"} \
 	-f "${DOCKERFILE}" \
 	--target "${DOCKER_TARGET}" \
 	${TAG_ARGS[@]+"${TAG_ARGS[@]}"} \

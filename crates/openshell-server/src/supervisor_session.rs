@@ -13,11 +13,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use openshell_core::proto::{
-    GatewayMessage, RelayFrame, RelayInit, RelayOpen, Sandbox, SessionAccepted, SupervisorMessage,
-    gateway_message, supervisor_message,
+    GatewayMessage, RelayFrame, RelayInit, RelayOpen, Sandbox, SessionAccepted, SshRelayTarget,
+    SupervisorMessage, gateway_message, relay_open, supervisor_message,
 };
 
 use crate::ServerState;
+use crate::auth::principal::Principal;
 
 const HEARTBEAT_INTERVAL_SECS: u32 = 15;
 const RELAY_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,8 +59,9 @@ struct LiveSession {
     connected_at: Instant,
 }
 
-/// Holds a oneshot sender that will deliver the upgraded relay stream.
-type RelayStreamSender = oneshot::Sender<tokio::io::DuplexStream>;
+/// Holds a oneshot sender that will deliver the upgraded relay stream or a
+/// target-open failure reported by the supervisor.
+type RelayStreamSender = oneshot::Sender<Result<tokio::io::DuplexStream, Status>>;
 
 impl openshell_driver_docker::SupervisorReadiness for SupervisorSessionRegistry {
     fn is_supervisor_connected(&self, sandbox_id: &str) -> bool {
@@ -79,6 +81,7 @@ pub struct SupervisorSessionRegistry {
 struct PendingRelay {
     sender: RelayStreamSender,
     sandbox_id: String,
+    relay_open: RelayOpen,
     created_at: Instant,
 }
 
@@ -234,12 +237,45 @@ impl SupervisorSessionRegistry {
         &self,
         sandbox_id: &str,
         session_wait_timeout: Duration,
-    ) -> Result<(String, oneshot::Receiver<tokio::io::DuplexStream>), Status> {
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
+        ),
+        Status,
+    > {
+        self.open_relay_with_target(
+            sandbox_id,
+            relay_open::Target::Ssh(SshRelayTarget {}),
+            String::new(),
+            session_wait_timeout,
+        )
+        .await
+    }
+
+    pub async fn open_relay_with_target(
+        &self,
+        sandbox_id: &str,
+        target: relay_open::Target,
+        service_id: String,
+        session_wait_timeout: Duration,
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
+        ),
+        Status,
+    > {
         let tx = self
             .wait_for_session(sandbox_id, session_wait_timeout)
             .await?;
 
         let channel_id = Uuid::new_v4().to_string();
+        let relay_open = RelayOpen {
+            channel_id: channel_id.clone(),
+            target: Some(target),
+            service_id,
+        };
 
         // Register the pending relay before sending RelayOpen to avoid a race.
         // Both caps are checked and the insert happens under a single lock hold
@@ -267,15 +303,14 @@ impl SupervisorSessionRegistry {
                 PendingRelay {
                     sender: relay_tx,
                     sandbox_id: sandbox_id.to_string(),
+                    relay_open: relay_open.clone(),
                     created_at: Instant::now(),
                 },
             );
         }
 
         let msg = GatewayMessage {
-            payload: Some(gateway_message::Payload::RelayOpen(RelayOpen {
-                channel_id: channel_id.clone(),
-            })),
+            payload: Some(gateway_message::Payload::RelayOpen(relay_open)),
         };
 
         if tx.send(msg).await.is_err() {
@@ -287,29 +322,62 @@ impl SupervisorSessionRegistry {
         Ok((channel_id, relay_rx))
     }
 
+    pub fn fail_pending_relay(&self, channel_id: &str, error: String) -> bool {
+        let pending = self.pending_relays.lock().unwrap().remove(channel_id);
+        if let Some(pending) = pending {
+            let _ = pending.sender.send(Err(Status::unavailable(error)));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Claim a pending relay channel. Called by the `/relay/{channel_id}` HTTP handler
     /// when the supervisor's reverse CONNECT arrives.
     ///
     /// Returns the `DuplexStream` half that the supervisor side should read/write.
     // `tonic::Status` is large but is the API surface of gRPC handlers.
     #[allow(clippy::result_large_err)]
-    pub fn claim_relay(&self, channel_id: &str) -> Result<tokio::io::DuplexStream, Status> {
+    pub fn claim_relay(
+        &self,
+        channel_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<tokio::io::DuplexStream, Status> {
         let pending = {
             let mut map = self.pending_relays.lock().unwrap();
-            map.remove(channel_id)
-                .ok_or_else(|| Status::not_found("unknown or expired relay channel"))?
-        };
+            let pending = map
+                .get(channel_id)
+                .ok_or_else(|| Status::not_found("unknown or expired relay channel"))?;
 
-        if pending.created_at.elapsed() > RELAY_PENDING_TIMEOUT {
-            return Err(Status::deadline_exceeded("relay channel timed out"));
-        }
+            if let Some(principal) = principal
+                && let Err(status) = crate::auth::guard::ensure_sandbox_principal_scope(
+                    principal,
+                    &pending.sandbox_id,
+                )
+            {
+                info!(
+                    channel_id = %channel_id,
+                    sandbox_id = %pending.sandbox_id,
+                    "relay stream: rejecting cross-sandbox claim"
+                );
+                return Err(status);
+            }
+
+            if pending.created_at.elapsed() > RELAY_PENDING_TIMEOUT {
+                map.remove(channel_id);
+                return Err(Status::deadline_exceeded("relay channel timed out"));
+            }
+
+            map.remove(channel_id)
+                .expect("pending relay existed before removal")
+        };
 
         // Create a duplex stream pair: one end for the gateway bridge, one for
         // the supervisor HTTP CONNECT handler.
         let (gateway_stream, supervisor_stream) = tokio::io::duplex(64 * 1024);
 
-        // Send the gateway-side stream to the waiter (ssh_tunnel or exec handler).
-        if pending.sender.send(gateway_stream).is_err() {
+        // Send the gateway-side stream to the waiter (exec handler or forward handler).
+        if pending.sender.send(Ok(gateway_stream)).is_err() {
             return Err(Status::internal("relay requester dropped"));
         }
 
@@ -329,10 +397,17 @@ impl SupervisorSessionRegistry {
 
     pub async fn replay_pending_relays(&self, sandbox_id: &str, tx: &mpsc::Sender<GatewayMessage>) {
         for channel_id in self.pending_channel_ids(sandbox_id) {
+            let relay_open = {
+                let pending = self.pending_relays.lock().unwrap();
+                pending
+                    .get(&channel_id)
+                    .map(|pending| pending.relay_open.clone())
+            };
+            let Some(relay_open) = relay_open else {
+                continue;
+            };
             let msg = GatewayMessage {
-                payload: Some(gateway_message::Payload::RelayOpen(RelayOpen {
-                    channel_id: channel_id.clone(),
-                })),
+                payload: Some(gateway_message::Payload::RelayOpen(relay_open)),
             };
             if tx.send(msg).await.is_err() {
                 warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, "supervisor session: failed to replay pending relay to superseding session");
@@ -398,6 +473,7 @@ pub async fn handle_relay_stream(
     >,
     Status,
 > {
+    let principal = request.extensions().get::<Principal>().cloned();
     let mut inbound = request.into_inner();
 
     // First frame must identify the channel.
@@ -419,7 +495,7 @@ pub async fn handle_relay_stream(
     };
 
     // Claim the pending relay. Consumes the entry — it cannot be reused.
-    let supervisor_side = registry.claim_relay(&channel_id)?;
+    let supervisor_side = registry.claim_relay(&channel_id, principal.as_ref())?;
     info!(channel_id = %channel_id, "relay stream: claimed pending relay, bridging");
 
     let (mut read_half, mut write_half) = tokio::io::split(supervisor_side);
@@ -503,6 +579,7 @@ pub async fn handle_connect_supervisor(
     >,
     Status,
 > {
+    let principal = request.extensions().get::<Principal>().cloned();
     let mut inbound = request.into_inner();
 
     // Step 1: Wait for SupervisorHello.
@@ -517,6 +594,9 @@ pub async fn handle_connect_supervisor(
     let sandbox_id = hello.sandbox_id.clone();
     if sandbox_id.is_empty() {
         return Err(Status::invalid_argument("sandbox_id is required"));
+    }
+    if let Some(principal) = principal.as_ref() {
+        crate::auth::guard::ensure_sandbox_principal_scope(principal, &sandbox_id)?;
     }
     require_persisted_sandbox(&state.store, &sandbox_id).await?;
 
@@ -579,6 +659,8 @@ pub async fn handle_connect_supervisor(
             error = %err,
             "supervisor session: failed to mark sandbox ready"
         );
+    } else {
+        state.telemetry.sandbox_session_connected(&sandbox_id);
     }
 
     // Step 4: Spawn the session loop that reads inbound messages.
@@ -599,6 +681,9 @@ pub async fn handle_connect_supervisor(
             .remove_if_current(&sandbox_id_clone, &session_id);
         if still_ours {
             info!(sandbox_id = %sandbox_id_clone, session_id = %session_id, "supervisor session: ended");
+            state_clone
+                .telemetry
+                .sandbox_session_disconnected(&sandbox_id_clone);
             if let Err(err) = state_clone
                 .compute
                 .supervisor_session_disconnected(&sandbox_id_clone)
@@ -626,7 +711,7 @@ pub async fn handle_connect_supervisor(
 }
 
 async fn run_session_loop(
-    _state: &Arc<ServerState>,
+    state: &Arc<ServerState>,
     sandbox_id: &str,
     session_id: &str,
     tx: &mpsc::Sender<GatewayMessage>,
@@ -647,7 +732,7 @@ async fn run_session_loop(
             msg = inbound.message() => {
                 match msg {
                     Ok(Some(msg)) => {
-                        handle_supervisor_message(sandbox_id, session_id, msg);
+                        handle_supervisor_message(state, sandbox_id, session_id, msg);
                     }
                     Ok(None) => {
                         info!(sandbox_id = %sandbox_id, session_id = %session_id, "supervisor session: stream closed by supervisor");
@@ -674,7 +759,12 @@ async fn run_session_loop(
     }
 }
 
-fn handle_supervisor_message(sandbox_id: &str, session_id: &str, msg: SupervisorMessage) {
+fn handle_supervisor_message(
+    state: &Arc<ServerState>,
+    sandbox_id: &str,
+    session_id: &str,
+    msg: SupervisorMessage,
+) {
     match msg.payload {
         Some(supervisor_message::Payload::Heartbeat(_)) => {
             // Heartbeat received — nothing to do for now.
@@ -688,11 +778,15 @@ fn handle_supervisor_message(sandbox_id: &str, session_id: &str, msg: Supervisor
                     "supervisor session: relay opened successfully"
                 );
             } else {
+                let failed = state
+                    .supervisor_sessions
+                    .fail_pending_relay(&result.channel_id, result.error.clone());
                 warn!(
                     sandbox_id = %sandbox_id,
                     session_id = %session_id,
                     channel_id = %result.channel_id,
                     error = %result.error,
+                    pending_relay_failed = failed,
                     "supervisor session: relay open failed"
                 );
             }
@@ -723,8 +817,14 @@ fn handle_supervisor_message(sandbox_id: &str, session_id: &str, msg: Supervisor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::identity::{Identity, IdentityProvider};
+    use crate::auth::principal::{SandboxIdentitySource, SandboxPrincipal, UserPrincipal};
     use crate::persistence::Store;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn test_store() -> Arc<Store> {
+        Arc::new(crate::persistence::test_store().await)
+    }
 
     /// Returns a shutdown sender with its receiver immediately dropped. Tests
     /// that don't observe the shutdown signal can use this to satisfy the
@@ -740,9 +840,49 @@ mod tests {
                 name: name.to_string(),
                 created_at_ms: 1_000_000,
                 labels: HashMap::new(),
+                resource_version: 0,
             }),
             ..Default::default()
         }
+    }
+
+    fn pending_relay(
+        sandbox_id: &str,
+        relay_tx: RelayStreamSender,
+        created_at: Instant,
+    ) -> PendingRelay {
+        PendingRelay {
+            sender: relay_tx,
+            sandbox_id: sandbox_id.to_string(),
+            relay_open: RelayOpen {
+                channel_id: "ch-test".to_string(),
+                target: Some(relay_open::Target::Ssh(SshRelayTarget {})),
+                service_id: String::new(),
+            },
+            created_at,
+        }
+    }
+
+    fn sandbox_principal(sandbox_id: &str) -> Principal {
+        Principal::Sandbox(SandboxPrincipal {
+            sandbox_id: sandbox_id.to_string(),
+            source: SandboxIdentitySource::BootstrapJwt {
+                issuer: "openshell-gateway:test".to_string(),
+            },
+            trust_domain: Some("openshell".to_string()),
+        })
+    }
+
+    fn user_principal(subject: &str) -> Principal {
+        Principal::User(UserPrincipal {
+            identity: Identity {
+                subject: subject.to_string(),
+                display_name: None,
+                roles: vec![],
+                scopes: vec![],
+                provider: IdentityProvider::Oidc,
+            },
+        })
     }
 
     // ---- registry: register / remove ----
@@ -863,6 +1003,7 @@ mod tests {
         match msg.payload {
             Some(gateway_message::Payload::RelayOpen(open)) => {
                 assert_eq!(open.channel_id, channel_id);
+                assert!(matches!(open.target, Some(relay_open::Target::Ssh(_))));
             }
             other => panic!("expected RelayOpen, got {other:?}"),
         }
@@ -944,11 +1085,7 @@ mod tests {
                 let sandbox_id = if i % 2 == 0 { "sbx-a" } else { "sbx-b" };
                 pending.insert(
                     format!("channel-{i}"),
-                    PendingRelay {
-                        sender: oneshot_tx,
-                        sandbox_id: sandbox_id.to_string(),
-                        created_at: Instant::now(),
-                    },
+                    pending_relay(sandbox_id, oneshot_tx, Instant::now()),
                 );
             }
         }
@@ -973,11 +1110,7 @@ mod tests {
                 let (oneshot_tx, _) = oneshot::channel();
                 pending.insert(
                     format!("channel-{i}"),
-                    PendingRelay {
-                        sender: oneshot_tx,
-                        sandbox_id: "sbx".to_string(),
-                        created_at: Instant::now(),
-                    },
+                    pending_relay("sbx", oneshot_tx, Instant::now()),
                 );
             }
         }
@@ -1129,11 +1262,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_persisted_sandbox_rejects_missing_sandbox() {
-        let store = Arc::new(
-            Store::connect("sqlite::memory:?cache=shared")
-                .await
-                .unwrap(),
-        );
+        let store = test_store().await;
 
         let err = require_persisted_sandbox(&store, "missing")
             .await
@@ -1144,11 +1273,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_persisted_sandbox_accepts_existing_sandbox() {
-        let store = Arc::new(
-            Store::connect("sqlite::memory:?cache=shared")
-                .await
-                .unwrap(),
-        );
+        let store = test_store().await;
         store
             .put_message(&sandbox_record("sbx-1", "sandbox-one"))
             .await
@@ -1164,7 +1289,10 @@ mod tests {
     #[test]
     fn claim_relay_unknown_channel() {
         let registry = SupervisorSessionRegistry::new();
-        let err = registry.claim_relay("nonexistent").expect_err("should err");
+        let principal = sandbox_principal("sbx-test");
+        let err = registry
+            .claim_relay("nonexistent", Some(&principal))
+            .expect_err("should err");
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
@@ -1174,16 +1302,76 @@ mod tests {
         let (relay_tx, _relay_rx) = oneshot::channel();
         registry.pending_relays.lock().unwrap().insert(
             "ch-1".to_string(),
-            PendingRelay {
-                sender: relay_tx,
-                sandbox_id: "sbx-test".to_string(),
-                created_at: Instant::now(),
-            },
+            pending_relay("sbx-test", relay_tx, Instant::now()),
         );
 
-        let result = registry.claim_relay("ch-1");
+        let principal = sandbox_principal("sbx-test");
+        let result = registry.claim_relay("ch-1", Some(&principal));
         assert!(result.is_ok());
         assert!(!registry.pending_relays.lock().unwrap().contains_key("ch-1"));
+    }
+
+    #[test]
+    fn claim_relay_rejects_cross_sandbox_principal_without_consuming_channel() {
+        let registry = SupervisorSessionRegistry::new();
+        let (relay_tx, _relay_rx) = oneshot::channel();
+        registry.pending_relays.lock().unwrap().insert(
+            "ch-cross".to_string(),
+            pending_relay("sbx-owner", relay_tx, Instant::now()),
+        );
+
+        let attacker = sandbox_principal("sbx-attacker");
+        let err = registry
+            .claim_relay("ch-cross", Some(&attacker))
+            .expect_err("cross-sandbox relay claim must fail");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            registry
+                .pending_relays
+                .lock()
+                .unwrap()
+                .contains_key("ch-cross"),
+            "failed cross-sandbox claim must not consume the channel"
+        );
+    }
+
+    #[test]
+    fn claim_relay_rejects_user_principal() {
+        let registry = SupervisorSessionRegistry::new();
+        let (relay_tx, _relay_rx) = oneshot::channel();
+        registry.pending_relays.lock().unwrap().insert(
+            "ch-user".to_string(),
+            pending_relay("sbx-owner", relay_tx, Instant::now()),
+        );
+
+        let err = registry
+            .claim_relay("ch-user", Some(&user_principal("alice")))
+            .expect_err("users are not supervisor identities");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn relay_open_failure_completes_pending_waiter() {
+        let registry = SupervisorSessionRegistry::new();
+        let (relay_tx, relay_rx) = oneshot::channel();
+        registry.pending_relays.lock().unwrap().insert(
+            "ch-fail".to_string(),
+            pending_relay("sbx-test", relay_tx, Instant::now()),
+        );
+
+        assert!(registry.fail_pending_relay("ch-fail", "target refused".to_string()));
+        assert!(
+            !registry
+                .pending_relays
+                .lock()
+                .unwrap()
+                .contains_key("ch-fail")
+        );
+
+        let result = relay_rx.await.expect("failure should wake waiter");
+        let status = result.expect_err("waiter should receive status failure");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "target refused");
     }
 
     #[test]
@@ -1192,17 +1380,17 @@ mod tests {
         let (relay_tx, _relay_rx) = oneshot::channel();
         registry.pending_relays.lock().unwrap().insert(
             "ch-old".to_string(),
-            PendingRelay {
-                sender: relay_tx,
-                sandbox_id: "sbx-test".to_string(),
-                created_at: Instant::now()
+            pending_relay(
+                "sbx-test",
+                relay_tx,
+                Instant::now()
                     .checked_sub(Duration::from_secs(60))
-                    .expect("test instant subtraction underflow"),
-            },
+                    .expect("test duration should be before now"),
+            ),
         );
 
         let err = registry
-            .claim_relay("ch-old")
+            .claim_relay("ch-old", Some(&sandbox_principal("sbx-test")))
             .expect_err("expired entry must fail");
         assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
         // Entry must have been consumed regardless.
@@ -1218,19 +1406,15 @@ mod tests {
     #[test]
     fn claim_relay_receiver_dropped_returns_internal() {
         let registry = SupervisorSessionRegistry::new();
-        let (relay_tx, relay_rx) = oneshot::channel::<tokio::io::DuplexStream>();
+        let (relay_tx, relay_rx) = oneshot::channel::<Result<tokio::io::DuplexStream, Status>>();
         drop(relay_rx); // Gateway-side waiter has given up already.
         registry.pending_relays.lock().unwrap().insert(
             "ch-1".to_string(),
-            PendingRelay {
-                sender: relay_tx,
-                sandbox_id: "sbx-test".to_string(),
-                created_at: Instant::now(),
-            },
+            pending_relay("sbx-test", relay_tx, Instant::now()),
         );
 
         let err = registry
-            .claim_relay("ch-1")
+            .claim_relay("ch-1", Some(&sandbox_principal("sbx-test")))
             .expect_err("should err when receiver is gone");
         assert_eq!(err.code(), tonic::Code::Internal);
     }
@@ -1238,18 +1422,19 @@ mod tests {
     #[tokio::test]
     async fn claim_relay_connects_both_ends() {
         let registry = SupervisorSessionRegistry::new();
-        let (relay_tx, relay_rx) = oneshot::channel::<tokio::io::DuplexStream>();
+        let (relay_tx, relay_rx) = oneshot::channel::<Result<tokio::io::DuplexStream, Status>>();
         registry.pending_relays.lock().unwrap().insert(
             "ch-io".to_string(),
-            PendingRelay {
-                sender: relay_tx,
-                sandbox_id: "sbx-test".to_string(),
-                created_at: Instant::now(),
-            },
+            pending_relay("sbx-test", relay_tx, Instant::now()),
         );
 
-        let mut supervisor_side = registry.claim_relay("ch-io").expect("claim should succeed");
-        let mut gateway_side = relay_rx.await.expect("gateway side should receive stream");
+        let mut supervisor_side = registry
+            .claim_relay("ch-io", Some(&sandbox_principal("sbx-test")))
+            .expect("claim should succeed");
+        let mut gateway_side = relay_rx
+            .await
+            .expect("gateway side should receive result")
+            .expect("gateway side should receive stream");
 
         // Supervisor side writes → gateway side reads.
         supervisor_side.write_all(b"hello").await.unwrap();
@@ -1272,13 +1457,13 @@ mod tests {
         let (relay_tx, _relay_rx) = oneshot::channel();
         registry.pending_relays.lock().unwrap().insert(
             "ch-old".to_string(),
-            PendingRelay {
-                sender: relay_tx,
-                sandbox_id: "sbx-test".to_string(),
-                created_at: Instant::now()
+            pending_relay(
+                "sbx-test",
+                relay_tx,
+                Instant::now()
                     .checked_sub(Duration::from_secs(60))
-                    .expect("test instant subtraction underflow"),
-            },
+                    .expect("test duration should be before now"),
+            ),
         );
 
         registry.reap_expired_relays();
@@ -1297,11 +1482,7 @@ mod tests {
         let (relay_tx, _relay_rx) = oneshot::channel();
         registry.pending_relays.lock().unwrap().insert(
             "ch-fresh".to_string(),
-            PendingRelay {
-                sender: relay_tx,
-                sandbox_id: "sbx-test".to_string(),
-                created_at: Instant::now(),
-            },
+            pending_relay("sbx-test", relay_tx, Instant::now()),
         );
 
         registry.reap_expired_relays();

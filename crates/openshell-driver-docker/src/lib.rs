@@ -8,8 +8,9 @@
 use bollard::Docker;
 use bollard::errors::Error as BollardError;
 use bollard::models::{
-    ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, HostConfig,
-    Mount, MountTypeEnum, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, CreateImageInfo,
+    DeviceRequest, EndpointSettings, HostConfig, NetworkCreateRequest, NetworkingConfig,
+    ProgressDetail, RestartPolicy, RestartPolicyNameEnum, SystemInfo,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptions, DownloadFromContainerOptionsBuilder,
@@ -17,52 +18,62 @@ use bollard::query_parameters::{
 };
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use openshell_core::config::{CDI_GPU_DEVICE_ALL, DEFAULT_STOP_TIMEOUT_SECS};
+use openshell_core::config::{
+    DEFAULT_DOCKER_NETWORK_NAME, DEFAULT_SANDBOX_PIDS_LIMIT, DEFAULT_STOP_TIMEOUT_SECS,
+};
+use openshell_core::driver_utils::{
+    LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME,
+    LABEL_SANDBOX_NAMESPACE, SUPERVISOR_IMAGE_BINARY_PATH, supervisor_image_should_refresh,
+};
+use openshell_core::gpu::cdi_gpu_device_ids;
+use openshell_core::progress::{
+    PROGRESS_STEP_PULLING_IMAGE, PROGRESS_STEP_REQUESTING_SANDBOX, PROGRESS_STEP_STARTING_SANDBOX,
+    format_bytes, mark_progress_active, mark_progress_complete, mark_progress_detail,
+};
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
-    DriverCondition, DriverSandbox, DriverSandboxStatus, DriverSandboxTemplate,
-    GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
-    ListSandboxesRequest, ListSandboxesResponse, StopSandboxRequest, StopSandboxResponse,
-    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
-    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
-    compute_driver_server::ComputeDriver, watch_sandboxes_event,
+    DriverCondition, DriverPlatformEvent, DriverSandbox, DriverSandboxStatus,
+    DriverSandboxTemplate, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
+    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, StopSandboxRequest,
+    StopSandboxResponse, ValidateSandboxCreateRequest, ValidateSandboxCreateResponse,
+    WatchSandboxesDeletedEvent, WatchSandboxesEvent, WatchSandboxesPlatformEvent,
+    WatchSandboxesRequest, WatchSandboxesSandboxEvent, compute_driver_server::ComputeDriver,
+    watch_sandboxes_event,
 };
 use openshell_core::{Config, Error, Result as CoreResult};
 use std::collections::HashMap;
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
+use url::Url;
 
 const WATCH_BUFFER: usize = 128;
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const WATCH_POLL_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-const MANAGED_BY_LABEL_KEY: &str = "openshell.ai/managed-by";
-const MANAGED_BY_LABEL_VALUE: &str = "openshell";
-const SANDBOX_ID_LABEL_KEY: &str = "openshell.ai/sandbox-id";
-const SANDBOX_NAME_LABEL_KEY: &str = "openshell.ai/sandbox-name";
-const SANDBOX_NAMESPACE_LABEL_KEY: &str = "openshell.ai/sandbox-namespace";
-
-const SUPERVISOR_MOUNT_PATH: &str = "/opt/openshell/bin/openshell-sandbox";
-const TLS_CA_MOUNT_PATH: &str = "/etc/openshell/tls/client/ca.crt";
-const TLS_CERT_MOUNT_PATH: &str = "/etc/openshell/tls/client/tls.crt";
-const TLS_KEY_MOUNT_PATH: &str = "/etc/openshell/tls/client/tls.key";
+const SUPERVISOR_MOUNT_PATH: &str = openshell_core::driver_utils::SUPERVISOR_CONTAINER_BINARY;
+const TLS_CA_MOUNT_PATH: &str = openshell_core::driver_utils::TLS_CA_MOUNT_PATH;
+const TLS_CERT_MOUNT_PATH: &str = openshell_core::driver_utils::TLS_CERT_MOUNT_PATH;
+const TLS_KEY_MOUNT_PATH: &str = openshell_core::driver_utils::TLS_KEY_MOUNT_PATH;
+const SANDBOX_TOKEN_MOUNT_PATH: &str = openshell_core::driver_utils::SANDBOX_TOKEN_MOUNT_PATH;
 const SANDBOX_COMMAND: &str = "sleep infinity";
-const HOST_OPENSHELL_INTERNAL_HOSTS_ENTRY: &str = "host.openshell.internal:127.0.0.1";
+const SUPERVISOR_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const HOST_OPENSHELL_INTERNAL: &str = "host.openshell.internal";
+const HOST_DOCKER_INTERNAL: &str = "host.docker.internal";
+const DOCKER_NETWORK_DRIVER: &str = "bridge";
 
 /// Default image holding the Linux `openshell-sandbox` binary. The gateway
 /// pulls this image and extracts the binary to a host-side cache when no
-/// explicit `--docker-supervisor-bin` override or local build is available.
+/// explicit `supervisor_bin` override or local build is available.
 const DEFAULT_DOCKER_SUPERVISOR_IMAGE_REPO: &str = "ghcr.io/nvidia/openshell/supervisor";
-
-/// Path to the supervisor binary inside the `openshell/supervisor` image.
-const SUPERVISOR_IMAGE_BINARY_PATH: &str = "/usr/local/bin/openshell-sandbox";
 
 /// Return the default `ghcr.io/nvidia/openshell/supervisor:<tag>` reference
 /// used when no supervisor binary override is provided.
@@ -80,7 +91,7 @@ pub fn default_docker_supervisor_image() -> String {
 /// fallback covers image build wrappers that already tag the gateway and
 /// supervisor together. Standalone release binaries also patch the Cargo
 /// package version, so use it when it has been set to a real release value.
-fn default_docker_supervisor_image_tag() -> &'static str {
+fn default_docker_supervisor_image_tag() -> String {
     resolve_default_docker_supervisor_image_tag(
         option_env!("OPENSHELL_IMAGE_TAG"),
         option_env!("IMAGE_TAG"),
@@ -92,8 +103,8 @@ fn resolve_default_docker_supervisor_image_tag(
     openshell_image_tag: Option<&'static str>,
     image_tag: Option<&'static str>,
     cargo_pkg_version: &'static str,
-) -> &'static str {
-    openshell_image_tag
+) -> String {
+    let tag = openshell_image_tag
         .filter(|tag| !tag.is_empty())
         .or_else(|| image_tag.filter(|tag| !tag.is_empty()))
         .unwrap_or_else(|| {
@@ -102,7 +113,9 @@ fn resolve_default_docker_supervisor_image_tag(
             } else {
                 cargo_pkg_version
             }
-        })
+        });
+
+    tag.replace('+', "-")
 }
 
 /// Queried by the Docker driver to decide when a sandbox's supervisor
@@ -117,8 +130,21 @@ pub trait SupervisorReadiness: Send + Sync + 'static {
 }
 
 /// Gateway-local configuration for the Docker compute driver.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DockerComputeConfig {
+    /// Default OCI image for sandboxes.
+    pub default_image: String,
+
+    /// Image pull policy for sandbox images.
+    pub image_pull_policy: String,
+
+    /// Namespace label applied to Docker sandboxes.
+    pub sandbox_namespace: String,
+
+    /// Gateway gRPC endpoint the sandbox connects back to.
+    pub grpc_endpoint: String,
+
     /// Optional override for the Linux `openshell-sandbox` binary mounted into containers.
     pub supervisor_bin: Option<PathBuf>,
 
@@ -136,6 +162,40 @@ pub struct DockerComputeConfig {
 
     /// Host-side private key for Docker sandbox mTLS.
     pub guest_tls_key: Option<PathBuf>,
+
+    /// Docker bridge network that sandbox containers join.
+    pub network_name: String,
+
+    /// Host gateway IP used for sandbox host aliases.
+    pub host_gateway_ip: String,
+
+    /// Unix socket path the in-container supervisor bridges relay traffic to.
+    pub ssh_socket_path: String,
+
+    /// Container cgroup PID limit for Docker-managed sandboxes.
+    ///
+    /// Set to `0` to leave Docker's runtime/default PID limit unchanged.
+    pub sandbox_pids_limit: i64,
+}
+
+impl Default for DockerComputeConfig {
+    fn default() -> Self {
+        Self {
+            default_image: openshell_core::image::default_sandbox_image(),
+            image_pull_policy: String::new(),
+            sandbox_namespace: "default".to_string(),
+            grpc_endpoint: String::new(),
+            supervisor_bin: None,
+            supervisor_image: None,
+            guest_tls_ca: None,
+            guest_tls_cert: None,
+            guest_tls_key: None,
+            network_name: DEFAULT_DOCKER_NETWORK_NAME.to_string(),
+            host_gateway_ip: String::new(),
+            ssh_socket_path: "/run/openshell/ssh.sock".to_string(),
+            sandbox_pids_limit: DEFAULT_SANDBOX_PIDS_LIMIT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +211,8 @@ struct DockerDriverRuntimeConfig {
     image_pull_policy: String,
     sandbox_namespace: String,
     grpc_endpoint: String,
+    network_name: String,
+    gateway_route: DockerGatewayRoute,
     ssh_socket_path: String,
     stop_timeout_secs: u32,
     log_level: String,
@@ -158,6 +220,16 @@ struct DockerDriverRuntimeConfig {
     guest_tls: Option<DockerGuestTlsPaths>,
     daemon_version: String,
     supports_gpu: bool,
+    sandbox_pids_limit: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DockerGatewayRoute {
+    Bridge {
+        bind_address: SocketAddr,
+        host_alias_ip: IpAddr,
+    },
+    HostGateway,
 }
 
 #[derive(Clone)]
@@ -165,7 +237,19 @@ pub struct DockerComputeDriver {
     docker: Arc<Docker>,
     config: DockerDriverRuntimeConfig,
     events: broadcast::Sender<WatchSandboxesEvent>,
+    pending: Arc<Mutex<HashMap<String, PendingSandboxRecord>>>,
     supervisor_readiness: Arc<dyn SupervisorReadiness>,
+}
+
+struct PendingSandboxRecord {
+    sandbox: DriverSandbox,
+    task: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone)]
+struct DockerProvisioningFailure {
+    reason: &'static str,
+    message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -183,43 +267,69 @@ impl DockerComputeDriver {
         docker_config: &DockerComputeConfig,
         supervisor_readiness: Arc<dyn SupervisorReadiness>,
     ) -> CoreResult<Self> {
-        if config.grpc_endpoint.trim().is_empty() {
-            return Err(Error::config(
-                "grpc_endpoint is required when using the docker compute driver",
-            ));
-        }
-
         let docker = Docker::connect_with_local_defaults()
             .map_err(|err| Error::execution(format!("failed to create Docker client: {err}")))?;
         let version = docker.version().await.map_err(|err| {
             Error::execution(format!("failed to query Docker daemon version: {err}"))
         })?;
-        let supports_gpu = docker
-            .info()
-            .await
-            .ok()
-            .and_then(|info| info.cdi_spec_dirs)
+        let info = docker.info().await.map_err(|err| {
+            Error::execution(format!("failed to query Docker daemon info: {err}"))
+        })?;
+        let supports_gpu = info
+            .cdi_spec_dirs
+            .as_ref()
             .is_some_and(|dirs| !dirs.is_empty());
+        validate_sandbox_pids_limit(docker_config.sandbox_pids_limit)?;
+        let gateway_port = config.bind_address.port();
+        if gateway_port == 0 {
+            return Err(Error::config(
+                "docker compute driver requires a fixed non-zero gateway bind port",
+            ));
+        }
+        let network_name = docker_network_name(docker_config);
+        let bridge_gateway_ip = ensure_bridge_network(&docker, &network_name).await?;
+        let host_gateway_ip = parse_optional_host_gateway_ip(&docker_config.host_gateway_ip)?;
+        let gateway_route =
+            docker_gateway_route(&info, bridge_gateway_ip, gateway_port, host_gateway_ip);
+        let mut docker_config = docker_config.clone();
+        if docker_config.grpc_endpoint.trim().is_empty() {
+            let scheme = if docker_guest_tls_configured(&docker_config) {
+                "https"
+            } else {
+                "http"
+            };
+            docker_config.grpc_endpoint =
+                format!("{scheme}://{HOST_OPENSHELL_INTERNAL}:{gateway_port}");
+        }
+        let grpc_endpoint = docker_container_openshell_endpoint(
+            &docker_config.grpc_endpoint,
+            HOST_OPENSHELL_INTERNAL,
+            gateway_port,
+        );
         let daemon_arch = normalize_docker_arch(version.arch.as_deref().unwrap_or_default());
-        let supervisor_bin = resolve_supervisor_bin(&docker, docker_config, &daemon_arch).await?;
-        let guest_tls = docker_guest_tls_paths(config, docker_config)?;
+        let supervisor_bin = resolve_supervisor_bin(&docker, &docker_config, &daemon_arch).await?;
+        let guest_tls = docker_guest_tls_paths(&docker_config)?;
 
         let driver = Self {
             docker: Arc::new(docker),
             config: DockerDriverRuntimeConfig {
-                default_image: config.sandbox_image.clone(),
-                image_pull_policy: config.sandbox_image_pull_policy.clone(),
-                sandbox_namespace: config.sandbox_namespace.clone(),
-                grpc_endpoint: config.grpc_endpoint.clone(),
-                ssh_socket_path: config.sandbox_ssh_socket_path.clone(),
+                default_image: docker_config.default_image.clone(),
+                image_pull_policy: docker_config.image_pull_policy.clone(),
+                sandbox_namespace: docker_config.sandbox_namespace.clone(),
+                grpc_endpoint,
+                network_name,
+                gateway_route,
+                ssh_socket_path: docker_config.ssh_socket_path.clone(),
                 stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
                 log_level: config.log_level.clone(),
                 supervisor_bin,
                 guest_tls,
                 daemon_version: version.version.unwrap_or_else(|| "unknown".to_string()),
                 supports_gpu,
+                sandbox_pids_limit: docker_config.sandbox_pids_limit,
             },
             events: broadcast::channel(WATCH_BUFFER).0,
+            pending: Arc::new(Mutex::new(HashMap::new())),
             supervisor_readiness,
         };
 
@@ -231,14 +341,20 @@ impl DockerComputeDriver {
         Ok(driver)
     }
 
-    fn capabilities(&self) -> GetCapabilitiesResponse {
-        GetCapabilitiesResponse {
-            driver_name: "docker".to_string(),
-            driver_version: self.config.daemon_version.clone(),
-            default_image: self.config.default_image.clone(),
-            supports_gpu: self.config.supports_gpu,
-            gpu_count: 0,
+    #[must_use]
+    pub fn gateway_bind_addresses(&self) -> Vec<SocketAddr> {
+        match self.config.gateway_route {
+            DockerGatewayRoute::Bridge { bind_address, .. } => vec![bind_address],
+            DockerGatewayRoute::HostGateway => Vec::new(),
         }
+    }
+
+    fn capabilities(&self) -> GetCapabilitiesResponse {
+        openshell_core::driver_utils::build_capabilities_response(
+            "docker",
+            &self.config.daemon_version,
+            &self.config.default_image,
+        )
     }
 
     fn validate_sandbox(
@@ -259,11 +375,7 @@ impl DockerComputeDriver {
                 "docker sandboxes require a template image",
             ));
         }
-        if spec.gpu && !config.supports_gpu {
-            return Err(Status::failed_precondition(
-                "docker GPU sandboxes require Docker CDI support. Enable CDI on the Docker daemon, then restart the OpenShell gateway/server so GPU capability is detected.",
-            ));
-        }
+        Self::validate_gpu_request(spec.gpu, config.supports_gpu)?;
         if !template.agent_socket_path.trim().is_empty() {
             return Err(Status::failed_precondition(
                 "docker compute driver does not support template.agent_socket_path",
@@ -283,6 +395,29 @@ impl DockerComputeDriver {
         Ok(())
     }
 
+    fn validate_sandbox_auth(sandbox: &DriverSandbox) -> Result<(), Status> {
+        let token_present = sandbox
+            .spec
+            .as_ref()
+            .is_some_and(|spec| !spec.sandbox_token.trim().is_empty());
+        if token_present {
+            return Ok(());
+        }
+
+        Err(Status::failed_precondition(
+            "docker sandboxes require gateway JWT auth; configure [openshell.gateway.gateway_jwt]",
+        ))
+    }
+
+    fn validate_gpu_request(gpu: bool, supports_gpu: bool) -> Result<(), Status> {
+        if gpu && !supports_gpu {
+            return Err(Status::failed_precondition(
+                "docker GPU sandboxes require Docker CDI support. Enable CDI on the Docker daemon, then restart the OpenShell gateway/server so GPU capability is detected.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn get_sandbox_snapshot(
         &self,
         sandbox_id: &str,
@@ -291,25 +426,36 @@ impl DockerComputeDriver {
         let container = self
             .find_managed_container_summary(sandbox_id, sandbox_name)
             .await?;
-        Ok(container.and_then(|summary| {
+        if let Some(sandbox) = container.and_then(|summary| {
             sandbox_from_container_summary(&summary, self.supervisor_readiness.as_ref())
-        }))
+        }) {
+            return Ok(Some(sandbox));
+        }
+
+        Ok(self.pending_snapshot(sandbox_id, sandbox_name).await)
     }
 
     async fn current_snapshots(&self) -> Result<Vec<DriverSandbox>, Status> {
         let containers = self.list_managed_container_summaries().await?;
-        let mut sandboxes = containers
+        let container_sandboxes = containers
             .iter()
             .filter_map(|summary| {
                 sandbox_from_container_summary(summary, self.supervisor_readiness.as_ref())
             })
             .collect::<Vec<_>>();
+        let mut by_id = self.pending_snapshot_map().await;
+        for sandbox in container_sandboxes {
+            by_id.insert(sandbox.id.clone(), sandbox);
+        }
+        let mut sandboxes = by_id.into_values().collect::<Vec<_>>();
         sandboxes.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(sandboxes)
     }
 
     async fn create_sandbox_inner(&self, sandbox: &DriverSandbox) -> Result<(), Status> {
         Self::validate_sandbox(sandbox, &self.config)?;
+        Self::validate_sandbox_auth(sandbox)?;
+        let _ = build_container_create_body(sandbox, &self.config)?;
 
         if self
             .find_managed_container_summary(&sandbox.id, &sandbox.name)
@@ -319,15 +465,76 @@ impl DockerComputeDriver {
             return Err(Status::already_exists("sandbox already exists"));
         }
 
+        self.reserve_pending_sandbox(sandbox).await?;
+        let image = sandbox_image(sandbox).unwrap_or_default();
+        self.publish_docker_progress(
+            &sandbox.id,
+            "Scheduled",
+            format!("Docker sandbox accepted for image \"{image}\""),
+            HashMap::from([("image_ref".to_string(), image)]),
+        );
+        self.publish_sandbox_snapshot(pending_sandbox_snapshot(
+            sandbox,
+            &self.config.sandbox_namespace,
+            provisioning_condition(),
+            false,
+        ));
+
+        let driver = self.clone();
+        let sandbox_for_task = sandbox.clone();
+        let sandbox_id = sandbox.id.clone();
+        let task = tokio::spawn(async move {
+            driver.provision_sandbox(sandbox_for_task).await;
+        });
+
+        let mut pending = self.pending.lock().await;
+        if let Some(record) = pending.get_mut(&sandbox_id) {
+            record.task = Some(task);
+        } else {
+            task.abort();
+        }
+
+        Ok(())
+    }
+
+    async fn provision_sandbox(&self, sandbox: DriverSandbox) {
+        match self.provision_sandbox_inner(&sandbox).await {
+            Ok(()) => {
+                self.clear_pending_sandbox(&sandbox.id).await;
+            }
+            Err(failure) => {
+                self.fail_pending_sandbox(&sandbox, &failure).await;
+            }
+        }
+    }
+
+    async fn provision_sandbox_inner(
+        &self,
+        sandbox: &DriverSandbox,
+    ) -> Result<(), DockerProvisioningFailure> {
         let template = sandbox
             .spec
             .as_ref()
             .and_then(|spec| spec.template.as_ref())
             .expect("validated sandbox has template");
-        self.ensure_image_available(&template.image).await?;
+        self.ensure_image_available(&sandbox.id, &template.image)
+            .await
+            .map_err(|status| {
+                DockerProvisioningFailure::new("ImagePullFailed", status.message())
+            })?;
+        let token_file_created = write_sandbox_token_file(sandbox, &self.config)
+            .await
+            .map_err(|status| {
+                DockerProvisioningFailure::new("SandboxTokenWriteFailed", status.message())
+            })?;
 
         let container_name = container_name_for_sandbox(sandbox);
-        let create_body = build_container_create_body(sandbox, &self.config)?;
+        let create_body = build_container_create_body(sandbox, &self.config).map_err(|status| {
+            if token_file_created {
+                cleanup_sandbox_token_file(sandbox, &self.config);
+            }
+            DockerProvisioningFailure::new("ContainerCreateFailed", status.message())
+        })?;
         self.docker
             .create_container(
                 Some(
@@ -339,8 +546,20 @@ impl DockerComputeDriver {
             )
             .await
             .map_err(|err| {
-                create_status_from_docker_error("create docker sandbox container", err)
+                if token_file_created {
+                    cleanup_sandbox_token_file(sandbox, &self.config);
+                }
+                DockerProvisioningFailure::from_status(
+                    "ContainerCreateFailed",
+                    create_status_from_docker_error("create docker sandbox container", err),
+                )
             })?;
+        self.publish_docker_progress(
+            &sandbox.id,
+            "Created",
+            format!("Created Docker container \"{container_name}\""),
+            HashMap::from([("container_name".to_string(), container_name.clone())]),
+        );
 
         if let Err(err) = self.docker.start_container(&container_name, None).await {
             let cleanup = self
@@ -358,10 +577,29 @@ impl DockerComputeDriver {
                     "Failed to clean up Docker container after start failure"
                 );
             }
-            return Err(create_status_from_docker_error(
-                "start docker sandbox container",
-                err,
+            if token_file_created {
+                cleanup_sandbox_token_file(sandbox, &self.config);
+            }
+            return Err(DockerProvisioningFailure::from_status(
+                "ContainerStartFailed",
+                create_status_from_docker_error("start docker sandbox container", err),
             ));
+        }
+        self.publish_docker_progress(
+            &sandbox.id,
+            "Started",
+            format!("Started Docker container \"{container_name}\""),
+            HashMap::from([("container_name".to_string(), container_name)]),
+        );
+        if let Err(err) = self
+            .publish_container_snapshot(&sandbox.id, &sandbox.name)
+            .await
+        {
+            warn!(
+                sandbox_id = %sandbox.id,
+                error = %err,
+                "Failed to publish Docker sandbox snapshot after start"
+            );
         }
 
         Ok(())
@@ -372,14 +610,44 @@ impl DockerComputeDriver {
         sandbox_id: &str,
         sandbox_name: &str,
     ) -> Result<bool, Status> {
+        let pending = self.remove_pending_sandbox(sandbox_id, sandbox_name).await;
+        if let Some(record) = pending.as_ref()
+            && let Some(task) = record.task.as_ref()
+        {
+            task.abort();
+        }
+
         let Some(container) = self
             .find_managed_container_summary(sandbox_id, sandbox_name)
             .await?
         else {
+            if let Some(record) = pending {
+                let container_name = container_name_for_sandbox(&record.sandbox);
+                match self
+                    .docker
+                    .remove_container(
+                        &container_name,
+                        Some(RemoveContainerOptionsBuilder::default().force(true).build()),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        cleanup_sandbox_token_file(&record.sandbox, &self.config);
+                        return Ok(true);
+                    }
+                    Err(err) if is_not_found_error(&err) => {
+                        cleanup_sandbox_token_file(&record.sandbox, &self.config);
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        return Err(internal_status("delete docker sandbox container", err));
+                    }
+                }
+            }
             return Ok(false);
         };
         let Some(target) = summary_container_target(&container) else {
-            return Ok(false);
+            return Ok(pending.is_some());
         };
 
         match self
@@ -390,8 +658,14 @@ impl DockerComputeDriver {
             )
             .await
         {
-            Ok(()) => Ok(true),
-            Err(err) if is_not_found_error(&err) => Ok(false),
+            Ok(()) => {
+                cleanup_sandbox_token_file_for_delete(sandbox_id, pending.as_ref(), &self.config);
+                Ok(true)
+            }
+            Err(err) if is_not_found_error(&err) => {
+                cleanup_sandbox_token_file_for_delete(sandbox_id, pending.as_ref(), &self.config);
+                Ok(pending.is_some())
+            }
             Err(err) => Err(internal_status("delete docker sandbox container", err)),
         }
     }
@@ -401,6 +675,14 @@ impl DockerComputeDriver {
             .find_managed_container_summary(sandbox_id, sandbox_name)
             .await?
         else {
+            if let Some(record) = self.remove_pending_sandbox(sandbox_id, sandbox_name).await {
+                if let Some(task) = record.task {
+                    task.abort();
+                }
+                cleanup_sandbox_token_file(&record.sandbox, &self.config);
+                self.publish_deleted(record.sandbox.id);
+                return Ok(());
+            }
             return Err(Status::not_found("sandbox not found"));
         };
         let Some(target) = summary_container_target(&container) else {
@@ -526,6 +808,167 @@ impl DockerComputeDriver {
         Ok(stopped)
     }
 
+    async fn reserve_pending_sandbox(&self, sandbox: &DriverSandbox) -> Result<(), Status> {
+        let mut pending = self.pending.lock().await;
+        if pending
+            .values()
+            .any(|record| record.sandbox.id == sandbox.id || record.sandbox.name == sandbox.name)
+        {
+            return Err(Status::already_exists("sandbox already exists"));
+        }
+
+        pending.insert(
+            sandbox.id.clone(),
+            PendingSandboxRecord {
+                sandbox: pending_sandbox_snapshot(
+                    sandbox,
+                    &self.config.sandbox_namespace,
+                    provisioning_condition(),
+                    false,
+                ),
+                task: None,
+            },
+        );
+        Ok(())
+    }
+
+    async fn pending_snapshot(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Option<DriverSandbox> {
+        let pending = self.pending.lock().await;
+        pending
+            .values()
+            .find(|record| pending_sandbox_matches(&record.sandbox, sandbox_id, sandbox_name))
+            .map(|record| record.sandbox.clone())
+    }
+
+    async fn pending_snapshot_map(&self) -> HashMap<String, DriverSandbox> {
+        let pending = self.pending.lock().await;
+        pending
+            .iter()
+            .map(|(sandbox_id, record)| (sandbox_id.clone(), record.sandbox.clone()))
+            .collect()
+    }
+
+    async fn clear_pending_sandbox(&self, sandbox_id: &str) {
+        let mut pending = self.pending.lock().await;
+        pending.remove(sandbox_id);
+    }
+
+    async fn remove_pending_sandbox(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Option<PendingSandboxRecord> {
+        let mut pending = self.pending.lock().await;
+        let id = pending.iter().find_map(|(id, record)| {
+            pending_sandbox_matches(&record.sandbox, sandbox_id, sandbox_name).then(|| id.clone())
+        })?;
+        pending.remove(&id)
+    }
+
+    async fn fail_pending_sandbox(
+        &self,
+        sandbox: &DriverSandbox,
+        failure: &DockerProvisioningFailure,
+    ) {
+        cleanup_sandbox_token_file(sandbox, &self.config);
+        let snapshot = pending_sandbox_snapshot(
+            sandbox,
+            &self.config.sandbox_namespace,
+            error_condition(failure.reason, &failure.message),
+            false,
+        );
+        {
+            let mut pending = self.pending.lock().await;
+            if let Some(record) = pending.get_mut(&sandbox.id) {
+                record.sandbox = snapshot.clone();
+                record.task = None;
+            } else {
+                return;
+            }
+        }
+
+        self.publish_platform_event(
+            sandbox.id.clone(),
+            platform_event(
+                "docker",
+                "Warning",
+                failure.reason,
+                format!("Docker sandbox provisioning failed: {}", failure.message),
+            ),
+        );
+        self.publish_sandbox_snapshot(snapshot);
+    }
+
+    async fn publish_container_snapshot(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Result<(), Status> {
+        if let Some(summary) = self
+            .find_managed_container_summary(sandbox_id, sandbox_name)
+            .await?
+            && let Some(sandbox) =
+                sandbox_from_container_summary(&summary, self.supervisor_readiness.as_ref())
+        {
+            self.publish_sandbox_snapshot(sandbox);
+        }
+        Ok(())
+    }
+
+    fn publish_sandbox_snapshot(&self, sandbox: DriverSandbox) {
+        let _ = self.events.send(WatchSandboxesEvent {
+            payload: Some(watch_sandboxes_event::Payload::Sandbox(
+                WatchSandboxesSandboxEvent {
+                    sandbox: Some(sandbox),
+                },
+            )),
+        });
+    }
+
+    fn publish_deleted(&self, sandbox_id: String) {
+        let _ = self.events.send(WatchSandboxesEvent {
+            payload: Some(watch_sandboxes_event::Payload::Deleted(
+                WatchSandboxesDeletedEvent { sandbox_id },
+            )),
+        });
+    }
+
+    fn publish_platform_event(&self, sandbox_id: String, event: DriverPlatformEvent) {
+        let _ = self.events.send(WatchSandboxesEvent {
+            payload: Some(watch_sandboxes_event::Payload::PlatformEvent(
+                WatchSandboxesPlatformEvent {
+                    sandbox_id,
+                    event: Some(event),
+                },
+            )),
+        });
+    }
+
+    fn publish_docker_progress(
+        &self,
+        sandbox_id: &str,
+        reason: &str,
+        message: String,
+        mut metadata: HashMap<String, String>,
+    ) {
+        attach_docker_progress_metadata(&mut metadata, reason, &message);
+        self.publish_platform_event(
+            sandbox_id.to_string(),
+            DriverPlatformEvent {
+                timestamp_ms: openshell_core::time::now_ms(),
+                source: "docker".to_string(),
+                r#type: "Normal".to_string(),
+                reason: reason.to_string(),
+                message,
+                metadata,
+            },
+        );
+    }
+
     async fn poll_loop(self) {
         let mut previous = match self.current_snapshot_map().await {
             Ok(snapshots) => snapshots,
@@ -588,9 +1031,9 @@ impl DockerComputeDriver {
     ) -> Result<Option<ContainerSummary>, Status> {
         let mut label_filter_values = Vec::new();
         if !sandbox_id.is_empty() {
-            label_filter_values.push(format!("{SANDBOX_ID_LABEL_KEY}={sandbox_id}"));
+            label_filter_values.push(format!("{LABEL_SANDBOX_ID}={sandbox_id}"));
         } else if !sandbox_name.is_empty() {
-            label_filter_values.push(format!("{SANDBOX_NAME_LABEL_KEY}={sandbox_name}"));
+            label_filter_values.push(format!("{LABEL_SANDBOX_NAME}={sandbox_name}"));
         }
 
         let filters =
@@ -611,44 +1054,64 @@ impl DockerComputeDriver {
                 return false;
             };
             let namespace_matches = labels
-                .get(SANDBOX_NAMESPACE_LABEL_KEY)
+                .get(LABEL_SANDBOX_NAMESPACE)
                 .is_some_and(|value| value == &self.config.sandbox_namespace);
             let id_matches = sandbox_id.is_empty()
                 || labels
-                    .get(SANDBOX_ID_LABEL_KEY)
+                    .get(LABEL_SANDBOX_ID)
                     .is_some_and(|value| value == sandbox_id);
             let name_matches = sandbox_name.is_empty()
                 || labels
-                    .get(SANDBOX_NAME_LABEL_KEY)
+                    .get(LABEL_SANDBOX_NAME)
                     .is_some_and(|value| value == sandbox_name);
             namespace_matches && id_matches && name_matches
         }))
     }
 
-    async fn ensure_image_available(&self, image: &str) -> Result<(), Status> {
+    async fn ensure_image_available(&self, sandbox_id: &str, image: &str) -> Result<(), Status> {
         let policy = self.config.image_pull_policy.trim().to_ascii_lowercase();
         match policy.as_str() {
             "" | "ifnotpresent" => {
                 if self.docker.inspect_image(image).await.is_ok() {
+                    self.publish_docker_progress(
+                        sandbox_id,
+                        "ImagePresent",
+                        format!("Docker image \"{image}\" is already present"),
+                        HashMap::from([("image_ref".to_string(), image.to_string())]),
+                    );
                     return Ok(());
                 }
-                self.pull_image(image).await
+                self.pull_image(sandbox_id, image).await
             }
-            "always" => self.pull_image(image).await,
+            "always" => self.pull_image(sandbox_id, image).await,
             "never" => match self.docker.inspect_image(image).await {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    self.publish_docker_progress(
+                        sandbox_id,
+                        "ImagePresent",
+                        format!("Docker image \"{image}\" is already present"),
+                        HashMap::from([("image_ref".to_string(), image.to_string())]),
+                    );
+                    Ok(())
+                }
                 Err(err) if is_not_found_error(&err) => Err(Status::failed_precondition(format!(
-                    "docker image '{image}' is not present locally and sandbox_image_pull_policy=Never"
+                    "docker image '{image}' is not present locally and image_pull_policy=Never"
                 ))),
                 Err(err) => Err(internal_status("inspect Docker image", err)),
             },
             other => Err(Status::failed_precondition(format!(
-                "unsupported docker sandbox_image_pull_policy '{other}'; expected Always, IfNotPresent, or Never",
+                "unsupported docker image_pull_policy '{other}'; expected Always, IfNotPresent, or Never",
             ))),
         }
     }
 
-    async fn pull_image(&self, image: &str) -> Result<(), Status> {
+    async fn pull_image(&self, sandbox_id: &str, image: &str) -> Result<(), Status> {
+        self.publish_docker_progress(
+            sandbox_id,
+            "Pulling",
+            format!("Pulling Docker image \"{image}\""),
+            HashMap::from([("image_ref".to_string(), image.to_string())]),
+        );
         let mut stream = self.docker.create_image(
             Some(CreateImageOptions {
                 from_image: Some(image.to_string()),
@@ -658,8 +1121,26 @@ impl DockerComputeDriver {
             None,
         );
         while let Some(result) = stream.next().await {
-            result.map_err(|err| internal_status("pull Docker image", err))?;
+            let info = result.map_err(|err| internal_status("pull Docker image", err))?;
+            if let Some(message) = info
+                .error_detail
+                .as_ref()
+                .and_then(|detail| detail.message.as_ref())
+            {
+                return Err(Status::failed_precondition(format!(
+                    "pull Docker image '{image}' failed: {message}"
+                )));
+            }
+            if let Some(event) = docker_pull_progress_event(image, &info) {
+                self.publish_platform_event(sandbox_id.to_string(), event);
+            }
         }
+        self.publish_docker_progress(
+            sandbox_id,
+            "Pulled",
+            format!("Pulled Docker image \"{image}\""),
+            HashMap::from([("image_ref".to_string(), image.to_string())]),
+        );
         Ok(())
     }
 }
@@ -750,11 +1231,21 @@ impl ComputeDriver for DockerComputeDriver {
         let request = request.into_inner();
         require_sandbox_identifier(&request.sandbox_id, &request.sandbox_name)?;
 
-        Ok(Response::new(DeleteSandboxResponse {
-            deleted: self
-                .delete_sandbox_inner(&request.sandbox_id, &request.sandbox_name)
-                .await?,
-        }))
+        let event_sandbox_id = request.sandbox_id.clone();
+        let deleted = self
+            .delete_sandbox_inner(&request.sandbox_id, &request.sandbox_name)
+            .await?;
+        if deleted && !event_sandbox_id.is_empty() {
+            let _ = self.events.send(WatchSandboxesEvent {
+                payload: Some(watch_sandboxes_event::Payload::Deleted(
+                    WatchSandboxesDeletedEvent {
+                        sandbox_id: event_sandbox_id,
+                    },
+                )),
+            });
+        }
+
+        Ok(Response::new(DeleteSandboxResponse { deleted }))
     }
 
     async fn watch_sandboxes(
@@ -803,77 +1294,424 @@ impl ComputeDriver for DockerComputeDriver {
     }
 }
 
-fn build_mounts(config: &DockerDriverRuntimeConfig) -> Vec<Mount> {
-    let mut mounts = vec![bind_mount(
-        &config.supervisor_bin,
-        SUPERVISOR_MOUNT_PATH,
-        true,
-    )];
-    if let Some(tls) = &config.guest_tls {
-        mounts.push(bind_mount(&tls.ca, TLS_CA_MOUNT_PATH, true));
-        mounts.push(bind_mount(&tls.cert, TLS_CERT_MOUNT_PATH, true));
-        mounts.push(bind_mount(&tls.key, TLS_KEY_MOUNT_PATH, true));
+impl DockerProvisioningFailure {
+    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
     }
-    mounts
+
+    fn from_status(reason: &'static str, status: Status) -> Self {
+        Self::new(reason, status.message())
+    }
 }
 
-fn bind_mount(source: &Path, target: &str, read_only: bool) -> Mount {
-    Mount {
-        target: Some(target.to_string()),
-        source: Some(source.display().to_string()),
-        typ: Some(MountTypeEnum::BIND),
-        read_only: Some(read_only),
-        ..Default::default()
+fn sandbox_image(sandbox: &DriverSandbox) -> Option<String> {
+    sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .map(|template| template.image.clone())
+        .filter(|image| !image.trim().is_empty())
+}
+
+fn pending_sandbox_snapshot(
+    sandbox: &DriverSandbox,
+    namespace: &str,
+    condition: DriverCondition,
+    deleting: bool,
+) -> DriverSandbox {
+    DriverSandbox {
+        id: sandbox.id.clone(),
+        name: sandbox.name.clone(),
+        namespace: namespace.to_string(),
+        spec: None,
+        status: Some(DriverSandboxStatus {
+            sandbox_name: sandbox.name.clone(),
+            instance_id: String::new(),
+            agent_fd: String::new(),
+            sandbox_fd: String::new(),
+            conditions: vec![condition],
+            deleting,
+        }),
+    }
+}
+
+fn pending_sandbox_matches(sandbox: &DriverSandbox, sandbox_id: &str, sandbox_name: &str) -> bool {
+    (!sandbox_id.is_empty() && sandbox.id == sandbox_id)
+        || (!sandbox_name.is_empty() && sandbox.name == sandbox_name)
+}
+
+fn provisioning_condition() -> DriverCondition {
+    DriverCondition {
+        r#type: "Ready".to_string(),
+        status: "False".to_string(),
+        reason: "Starting".to_string(),
+        message: "Docker container is starting".to_string(),
+        last_transition_time: String::new(),
+    }
+}
+
+fn error_condition(reason: &str, message: &str) -> DriverCondition {
+    DriverCondition {
+        r#type: "Ready".to_string(),
+        status: "False".to_string(),
+        reason: reason.to_string(),
+        message: message.to_string(),
+        last_transition_time: String::new(),
+    }
+}
+
+fn platform_event(
+    source: &str,
+    event_type: &str,
+    reason: &str,
+    message: String,
+) -> DriverPlatformEvent {
+    DriverPlatformEvent {
+        timestamp_ms: openshell_core::time::now_ms(),
+        source: source.to_string(),
+        r#type: event_type.to_string(),
+        reason: reason.to_string(),
+        message,
+        metadata: HashMap::new(),
+    }
+}
+
+fn docker_pull_progress_event(image: &str, info: &CreateImageInfo) -> Option<DriverPlatformEvent> {
+    let status = info.status.as_deref().map(str::trim)?;
+    if status.is_empty() {
+        return None;
+    }
+
+    let mut metadata = HashMap::from([
+        ("image_ref".to_string(), image.to_string()),
+        ("docker_status".to_string(), status.to_string()),
+    ]);
+    if let Some(layer_id) = info.id.as_deref().filter(|id| !id.is_empty()) {
+        metadata.insert("layer_id".to_string(), layer_id.to_string());
+    }
+    if let Some(detail) = docker_pull_progress_detail(info) {
+        metadata.insert("detail".to_string(), detail);
+    }
+    attach_docker_progress_metadata(&mut metadata, "PullingLayer", status);
+
+    Some(DriverPlatformEvent {
+        timestamp_ms: openshell_core::time::now_ms(),
+        source: "docker".to_string(),
+        r#type: "Normal".to_string(),
+        reason: "PullingLayer".to_string(),
+        message: docker_pull_message(info, status),
+        metadata,
+    })
+}
+
+fn docker_pull_message(info: &CreateImageInfo, status: &str) -> String {
+    info.id.as_deref().filter(|id| !id.is_empty()).map_or_else(
+        || format!("Docker image pull: {status}"),
+        |layer_id| format!("Docker image pull {layer_id}: {status}"),
+    )
+}
+
+fn docker_pull_progress_detail(info: &CreateImageInfo) -> Option<String> {
+    let status = info.status.as_deref().unwrap_or("Pulling");
+    let layer_id = info.id.as_deref().filter(|id| !id.is_empty());
+    let progress = info
+        .progress_detail
+        .as_ref()
+        .and_then(format_progress_detail);
+
+    match (layer_id, progress) {
+        (Some(layer_id), Some(progress)) => Some(format!("{status} {layer_id} ({progress})")),
+        (Some(layer_id), None) => Some(format!("{status} {layer_id}")),
+        (None, Some(progress)) => Some(format!("{status} ({progress})")),
+        (None, None) => (!status.is_empty()).then(|| status.to_string()),
+    }
+}
+
+fn format_progress_detail(progress: &ProgressDetail) -> Option<String> {
+    let current = progress.current.and_then(|value| u64::try_from(value).ok());
+    let total = progress
+        .total
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value > 0);
+
+    match (current, total) {
+        (Some(current), Some(total)) => {
+            Some(format!("{}/{}", format_bytes(current), format_bytes(total)))
+        }
+        (Some(current), _) if current > 0 => Some(format_bytes(current)),
+        _ => None,
+    }
+}
+
+fn attach_docker_progress_metadata(
+    metadata: &mut HashMap<String, String>,
+    reason: &str,
+    message: &str,
+) {
+    match reason {
+        "Scheduled" => {
+            mark_progress_complete(
+                metadata,
+                PROGRESS_STEP_REQUESTING_SANDBOX,
+                "Sandbox allocated",
+            );
+            mark_progress_active(metadata, PROGRESS_STEP_PULLING_IMAGE);
+            if let Some(image) = metadata.get("image_ref").cloned() {
+                mark_progress_detail(metadata, image);
+            }
+        }
+        "Pulling" => {
+            mark_progress_active(metadata, PROGRESS_STEP_PULLING_IMAGE);
+            if let Some(image) = metadata.get("image_ref").cloned() {
+                mark_progress_detail(metadata, image);
+            }
+        }
+        "PullingLayer" => {
+            mark_progress_active(metadata, PROGRESS_STEP_PULLING_IMAGE);
+            if let Some(detail) = metadata
+                .get("detail")
+                .cloned()
+                .filter(|detail| !detail.is_empty())
+            {
+                mark_progress_detail(metadata, detail);
+            } else if !message.is_empty() {
+                mark_progress_detail(metadata, message);
+            }
+        }
+        "ImagePresent" => {
+            mark_progress_complete(
+                metadata,
+                PROGRESS_STEP_PULLING_IMAGE,
+                "Image already present",
+            );
+            mark_progress_active(metadata, PROGRESS_STEP_STARTING_SANDBOX);
+        }
+        "Pulled" => {
+            mark_progress_complete(metadata, PROGRESS_STEP_PULLING_IMAGE, "Image pulled");
+            mark_progress_active(metadata, PROGRESS_STEP_STARTING_SANDBOX);
+        }
+        "Created" => {
+            mark_progress_active(metadata, PROGRESS_STEP_STARTING_SANDBOX);
+            mark_progress_detail(metadata, "Container created");
+        }
+        "Started" => {
+            mark_progress_active(metadata, PROGRESS_STEP_STARTING_SANDBOX);
+            mark_progress_detail(metadata, "Waiting for supervisor relay");
+        }
+        _ => {}
+    }
+}
+
+fn build_binds(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<Vec<String>, Status> {
+    let mut binds = vec![format!(
+        "{}:{}:ro,z",
+        config.supervisor_bin.display(),
+        SUPERVISOR_MOUNT_PATH
+    )];
+    if let Some(tls) = &config.guest_tls {
+        binds.push(format!("{}:{}:ro,z", tls.ca.display(), TLS_CA_MOUNT_PATH));
+        binds.push(format!(
+            "{}:{}:ro,z",
+            tls.cert.display(),
+            TLS_CERT_MOUNT_PATH
+        ));
+        binds.push(format!("{}:{}:ro,z", tls.key.display(), TLS_KEY_MOUNT_PATH));
+    }
+    if sandbox
+        .spec
+        .as_ref()
+        .is_some_and(|spec| !spec.sandbox_token.is_empty())
+    {
+        binds.push(format!(
+            "{}:{}:ro,z",
+            sandbox_token_host_path(sandbox, config)?.display(),
+            SANDBOX_TOKEN_MOUNT_PATH
+        ));
+    }
+    Ok(binds)
+}
+
+fn sandbox_token_host_path(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<PathBuf, Status> {
+    sandbox_token_host_path_by_id(&sandbox.id, config)
+}
+
+fn sandbox_token_host_path_by_id(
+    sandbox_id: &str,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<PathBuf, Status> {
+    openshell_core::driver_utils::sandbox_token_path(
+        "docker-sandbox-tokens",
+        Some(&config.sandbox_namespace),
+        sandbox_id,
+    )
+    .map_err(|err| {
+        Status::internal(format!(
+            "resolve sandbox token state directory failed: {err}"
+        ))
+    })
+}
+
+async fn write_sandbox_token_file(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<bool, Status> {
+    let Some(spec) = sandbox.spec.as_ref() else {
+        return Ok(false);
+    };
+    if spec.sandbox_token.is_empty() {
+        return Ok(false);
+    }
+    let path = sandbox_token_host_path(sandbox, config)?;
+    if let Some(parent) = path.parent() {
+        openshell_core::paths::create_dir_restricted(parent).map_err(|err| {
+            Status::internal(format!(
+                "create sandbox token directory {} failed: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    tokio::fs::write(&path, format!("{}\n", spec.sandbox_token))
+        .await
+        .map_err(|err| {
+            Status::internal(format!(
+                "write sandbox token file {} failed: {err}",
+                path.display()
+            ))
+        })?;
+    openshell_core::paths::set_file_owner_only(&path).map_err(|err| {
+        Status::internal(format!(
+            "restrict sandbox token file {} failed: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(true)
+}
+
+fn cleanup_sandbox_token_file(sandbox: &DriverSandbox, config: &DockerDriverRuntimeConfig) {
+    cleanup_sandbox_token_file_by_id(&sandbox.id, config);
+}
+
+fn cleanup_sandbox_token_file_for_delete(
+    sandbox_id: &str,
+    pending: Option<&PendingSandboxRecord>,
+    config: &DockerDriverRuntimeConfig,
+) {
+    if !sandbox_id.is_empty() {
+        cleanup_sandbox_token_file_by_id(sandbox_id, config);
+    } else if let Some(record) = pending {
+        cleanup_sandbox_token_file(&record.sandbox, config);
+    }
+}
+
+fn cleanup_sandbox_token_file_by_id(sandbox_id: &str, config: &DockerDriverRuntimeConfig) {
+    let Ok(path) = sandbox_token_host_path_by_id(sandbox_id, config) else {
+        return;
+    };
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(
+            sandbox_id = %sandbox_id,
+            path = %path.display(),
+            error = %err,
+            "Failed to remove Docker sandbox token file"
+        );
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
 fn build_environment(sandbox: &DriverSandbox, config: &DockerDriverRuntimeConfig) -> Vec<String> {
     let mut environment = HashMap::from([
         ("HOME".to_string(), "/root".to_string()),
-        (
-            "PATH".to_string(),
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-        ),
+        ("PATH".to_string(), SUPERVISOR_PATH.to_string()),
         ("TERM".to_string(), "xterm".to_string()),
         (
             "OPENSHELL_LOG_LEVEL".to_string(),
-            sandbox_log_level(sandbox, &config.log_level),
+            openshell_core::driver_utils::sandbox_log_level(sandbox, &config.log_level),
         ),
     ]);
 
     if let Some(spec) = sandbox.spec.as_ref() {
+        let mut user_env = HashMap::new();
         if let Some(template) = spec.template.as_ref() {
-            environment.extend(template.environment.clone());
+            user_env.extend(template.environment.clone());
         }
-        environment.extend(spec.environment.clone());
+        user_env.extend(spec.environment.clone());
+        environment.extend(user_env.clone());
+        if !user_env.is_empty()
+            && let Ok(json) = serde_json::to_string(&user_env)
+        {
+            environment.insert(
+                openshell_core::sandbox_env::USER_ENVIRONMENT.to_string(),
+                json,
+            );
+        }
     }
 
     environment.insert(
-        "OPENSHELL_ENDPOINT".to_string(),
+        openshell_core::sandbox_env::ENDPOINT.to_string(),
         config.grpc_endpoint.clone(),
     );
-    environment.insert("OPENSHELL_SANDBOX_ID".to_string(), sandbox.id.clone());
-    environment.insert("OPENSHELL_SANDBOX".to_string(), sandbox.name.clone());
     environment.insert(
-        "OPENSHELL_SSH_SOCKET_PATH".to_string(),
+        openshell_core::sandbox_env::SANDBOX_ID.to_string(),
+        sandbox.id.clone(),
+    );
+    environment.insert(
+        openshell_core::sandbox_env::SANDBOX.to_string(),
+        sandbox.name.clone(),
+    );
+    environment.insert(
+        openshell_core::sandbox_env::SSH_SOCKET_PATH.to_string(),
         config.ssh_socket_path.clone(),
     );
     environment.insert(
-        "OPENSHELL_SANDBOX_COMMAND".to_string(),
+        openshell_core::sandbox_env::SANDBOX_COMMAND.to_string(),
         SANDBOX_COMMAND.to_string(),
     );
+    environment.insert(
+        openshell_core::sandbox_env::TELEMETRY_ENABLED.to_string(),
+        openshell_core::telemetry::enabled_env_value().to_string(),
+    );
+    // The root supervisor executes namespace helpers during bootstrap; keep
+    // their search path driver-owned even when the template/spec set PATH.
+    environment.insert("PATH".to_string(), SUPERVISOR_PATH.to_string());
     if config.guest_tls.is_some() {
         environment.insert(
-            "OPENSHELL_TLS_CA".to_string(),
+            openshell_core::sandbox_env::TLS_CA.to_string(),
             TLS_CA_MOUNT_PATH.to_string(),
         );
         environment.insert(
-            "OPENSHELL_TLS_CERT".to_string(),
+            openshell_core::sandbox_env::TLS_CERT.to_string(),
             TLS_CERT_MOUNT_PATH.to_string(),
         );
         environment.insert(
-            "OPENSHELL_TLS_KEY".to_string(),
+            openshell_core::sandbox_env::TLS_KEY.to_string(),
             TLS_KEY_MOUNT_PATH.to_string(),
+        );
+    }
+
+    environment.remove(openshell_core::sandbox_env::SANDBOX_TOKEN);
+    environment.remove(openshell_core::sandbox_env::SANDBOX_TOKEN_FILE);
+
+    // Gateway-minted sandbox JWT. Keep the raw bearer out of container
+    // metadata; the supervisor reads it from this driver-owned bind mount.
+    if let Some(spec) = sandbox.spec.as_ref()
+        && !spec.sandbox_token.is_empty()
+    {
+        environment.insert(
+            openshell_core::sandbox_env::SANDBOX_TOKEN_FILE.to_string(),
+            SANDBOX_TOKEN_MOUNT_PATH.to_string(),
         );
     }
 
@@ -885,11 +1723,11 @@ fn build_environment(sandbox: &DriverSandbox, config: &DockerDriverRuntimeConfig
         .collect()
 }
 
-fn docker_gpu_device_requests(gpu: bool) -> Option<Vec<DeviceRequest>> {
-    gpu.then(|| {
+fn docker_gpu_device_requests(gpu: bool, gpu_device: &str) -> Option<Vec<DeviceRequest>> {
+    cdi_gpu_device_ids(gpu, gpu_device).map(|device_ids| {
         vec![DeviceRequest {
             driver: Some("cdi".to_string()),
-            device_ids: Some(vec![CDI_GPU_DEVICE_ALL.to_string()]),
+            device_ids: Some(device_ids),
             ..Default::default()
         }]
     })
@@ -910,17 +1748,17 @@ fn build_container_create_body(
     let resource_limits = docker_resource_limits(template)?;
     let mut labels = template.labels.clone();
     labels.insert(
-        MANAGED_BY_LABEL_KEY.to_string(),
-        MANAGED_BY_LABEL_VALUE.to_string(),
+        LABEL_MANAGED_BY.to_string(),
+        LABEL_MANAGED_BY_VALUE.to_string(),
     );
-    labels.insert(SANDBOX_ID_LABEL_KEY.to_string(), sandbox.id.clone());
-    labels.insert(SANDBOX_NAME_LABEL_KEY.to_string(), sandbox.name.clone());
+    labels.insert(LABEL_SANDBOX_ID.to_string(), sandbox.id.clone());
+    labels.insert(LABEL_SANDBOX_NAME.to_string(), sandbox.name.clone());
     // The list/get/find paths filter by `config.sandbox_namespace`, so use
     // the same value here. `DriverSandbox.namespace` is unset on the request
     // path (the gateway elides it), and using it would produce containers
     // that the driver itself cannot find afterwards.
     labels.insert(
-        SANDBOX_NAMESPACE_LABEL_KEY.to_string(),
+        LABEL_SANDBOX_NAMESPACE.to_string(),
         config.sandbox_namespace.clone(),
     );
 
@@ -936,8 +1774,9 @@ fn build_container_create_body(
         host_config: Some(HostConfig {
             nano_cpus: resource_limits.nano_cpus,
             memory: resource_limits.memory_bytes,
-            device_requests: docker_gpu_device_requests(spec.gpu),
-            mounts: Some(build_mounts(config)),
+            pids_limit: docker_pids_limit(config.sandbox_pids_limit)?,
+            device_requests: docker_gpu_device_requests(spec.gpu, &spec.gpu_device),
+            binds: Some(build_binds(sandbox, config)?),
             restart_policy: Some(RestartPolicy {
                 name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
                 maximum_retry_count: None,
@@ -959,17 +1798,15 @@ fn build_container_create_body(
             // container layer is redundant relative to those controls
             // and conflicts with them in this case.
             security_opt: Some(vec!["apparmor=unconfined".to_string()]),
-            // Run in the host network namespace so a gateway bound to
-            // 127.0.0.1 is reachable from the supervisor as 127.0.0.1.
-            // The supervisor still creates a nested network namespace for
-            // the sandboxed workload and forces workload traffic through
-            // its policy proxy.
-            network_mode: Some("host".to_string()),
-            // Keep a stable host alias available inside the container without
-            // requiring users to edit the host's /etc/hosts. In host network
-            // mode this resolves back to the host loopback gateway.
-            extra_hosts: Some(vec![HOST_OPENSHELL_INTERNAL_HOSTS_ENTRY.to_string()]),
+            network_mode: Some(config.network_name.clone()),
+            extra_hosts: Some(docker_extra_hosts(&config.gateway_route)),
             ..Default::default()
+        }),
+        networking_config: Some(NetworkingConfig {
+            endpoints_config: Some(HashMap::from([(
+                config.network_name.clone(),
+                EndpointSettings::default(),
+            )])),
         }),
         ..Default::default()
     })
@@ -989,14 +1826,220 @@ fn require_sandbox_identifier(sandbox_id: &str, sandbox_name: &str) -> Result<()
     Ok(())
 }
 
-fn sandbox_log_level(sandbox: &DriverSandbox, default_level: &str) -> String {
-    sandbox
-        .spec
-        .as_ref()
-        .map(|spec| spec.log_level.as_str())
-        .filter(|level| !level.is_empty())
-        .unwrap_or(default_level)
-        .to_string()
+fn docker_container_openshell_endpoint(endpoint: &str, host: &str, port: u16) -> String {
+    let Ok(mut url) = Url::parse(endpoint) else {
+        return endpoint.to_string();
+    };
+
+    if url.set_host(Some(host)).is_ok() && url.set_port(Some(port)).is_ok() {
+        return url.to_string();
+    }
+
+    endpoint.to_string()
+}
+
+fn docker_network_name(config: &DockerComputeConfig) -> String {
+    let name = config.network_name.trim();
+    if name.is_empty() {
+        return DEFAULT_DOCKER_NETWORK_NAME.to_string();
+    }
+    name.to_string()
+}
+
+fn parse_optional_host_gateway_ip(value: &str) -> CoreResult<Option<IpAddr>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    trimmed
+        .parse()
+        .map(Some)
+        .map_err(|err| Error::config(format!("invalid host_gateway_ip value '{trimmed}': {err}")))
+}
+
+fn docker_gateway_route(
+    info: &SystemInfo,
+    bridge_gateway_ip: IpAddr,
+    port: u16,
+    host_gateway_ip: Option<IpAddr>,
+) -> DockerGatewayRoute {
+    docker_gateway_route_for_host(
+        info,
+        bridge_gateway_ip,
+        port,
+        host_gateway_ip,
+        host_runtime_requires_host_gateway_alias(),
+    )
+}
+
+fn docker_gateway_route_for_host(
+    info: &SystemInfo,
+    bridge_gateway_ip: IpAddr,
+    port: u16,
+    host_gateway_ip: Option<IpAddr>,
+    host_requires_host_gateway_alias: bool,
+) -> DockerGatewayRoute {
+    if let Some(host_alias_ip) = host_gateway_ip {
+        return DockerGatewayRoute::Bridge {
+            bind_address: SocketAddr::new(host_alias_ip, port),
+            host_alias_ip,
+        };
+    }
+
+    if host_requires_host_gateway_alias || uses_host_gateway_alias(info) {
+        DockerGatewayRoute::HostGateway
+    } else {
+        DockerGatewayRoute::Bridge {
+            bind_address: SocketAddr::new(bridge_gateway_ip, port),
+            host_alias_ip: bridge_gateway_ip,
+        }
+    }
+}
+
+fn host_runtime_requires_host_gateway_alias() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Detect Docker Desktop and behaviourally compatible runtimes - Colima,
+/// Lima, Rancher Desktop, and `OrbStack` - that share Docker Desktop's routing
+/// constraint: the bridge gateway IP is reachable from inside containers but
+/// not from the `OpenShell` server process running on the host, so callbacks
+/// must traverse `host-gateway`.
+///
+/// Each runtime is detected via the daemon's reported OS string or hostname,
+/// supplemented by labels where the runtime publishes them.
+fn uses_host_gateway_alias(info: &SystemInfo) -> bool {
+    let operating_system = info
+        .operating_system
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if operating_system.contains("docker desktop") {
+        return true;
+    }
+
+    let name = info
+        .name
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.starts_with("colima")
+        || name.starts_with("lima-")
+        || name.starts_with("rancher-desktop")
+        || name.starts_with("orbstack")
+    {
+        return true;
+    }
+
+    info.labels.as_ref().is_some_and(|labels| {
+        labels.iter().any(|label| {
+            label.starts_with("com.docker.desktop.")
+                || label.starts_with("dev.rancherdesktop.")
+                || label.starts_with("dev.orbstack.")
+        })
+    })
+}
+
+fn docker_extra_hosts(route: &DockerGatewayRoute) -> Vec<String> {
+    match route {
+        DockerGatewayRoute::Bridge { host_alias_ip, .. } => vec![
+            format!("{HOST_DOCKER_INTERNAL}:{host_alias_ip}"),
+            format!("{HOST_OPENSHELL_INTERNAL}:{host_alias_ip}"),
+        ],
+        DockerGatewayRoute::HostGateway => vec![
+            format!("{HOST_DOCKER_INTERNAL}:host-gateway"),
+            format!("{HOST_OPENSHELL_INTERNAL}:host-gateway"),
+        ],
+    }
+}
+
+async fn ensure_bridge_network(docker: &Docker, network_name: &str) -> CoreResult<IpAddr> {
+    match docker.inspect_network(network_name, None).await {
+        Ok(network) => return validate_bridge_network(network_name, &network),
+        Err(err) if !is_not_found_error(&err) => {
+            return Err(Error::execution(format!(
+                "failed to inspect Docker network '{network_name}': {err}"
+            )));
+        }
+        Err(_) => {}
+    }
+
+    docker
+        .create_network(NetworkCreateRequest {
+            name: network_name.to_string(),
+            driver: Some(DOCKER_NETWORK_DRIVER.to_string()),
+            attachable: Some(true),
+            labels: Some(HashMap::from([(
+                LABEL_MANAGED_BY.to_string(),
+                LABEL_MANAGED_BY_VALUE.to_string(),
+            )])),
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
+        .or_else(|err| {
+            if is_conflict_error(&err) {
+                Ok(())
+            } else {
+                Err(Error::execution(format!(
+                    "failed to create Docker network '{network_name}': {err}"
+                )))
+            }
+        })?;
+
+    let network = docker
+        .inspect_network(network_name, None)
+        .await
+        .map_err(|err| {
+            Error::execution(format!(
+                "failed to inspect Docker network '{network_name}' after create: {err}"
+            ))
+        })?;
+    validate_bridge_network(network_name, &network)
+}
+
+fn validate_bridge_network(
+    network_name: &str,
+    network: &bollard::models::NetworkInspect,
+) -> CoreResult<IpAddr> {
+    if network.driver.as_deref() != Some(DOCKER_NETWORK_DRIVER) {
+        return Err(Error::config(format!(
+            "Docker network '{network_name}' must use the '{DOCKER_NETWORK_DRIVER}' driver, found '{}'",
+            network.driver.as_deref().unwrap_or("unknown")
+        )));
+    }
+
+    docker_bridge_gateway_ip(network_name, network)
+}
+
+fn docker_bridge_gateway_ip(
+    network_name: &str,
+    network: &bollard::models::NetworkInspect,
+) -> CoreResult<IpAddr> {
+    let Some(configs) = network.ipam.as_ref().and_then(|ipam| ipam.config.as_ref()) else {
+        return Err(Error::config(format!(
+            "Docker bridge network '{network_name}' does not expose IPAM gateway configuration"
+        )));
+    };
+
+    for config in configs {
+        let Some(gateway) = config.gateway.as_deref() else {
+            continue;
+        };
+        let ip = gateway.parse::<IpAddr>().map_err(|err| {
+            Error::config(format!(
+                "Docker bridge network '{network_name}' has invalid gateway '{gateway}': {err}"
+            ))
+        })?;
+        if matches!(ip, IpAddr::V4(_)) {
+            return Ok(ip);
+        }
+    }
+
+    Err(Error::config(format!(
+        "Docker bridge network '{network_name}' does not have an IPv4 IPAM gateway"
+    )))
 }
 
 fn docker_resource_limits(
@@ -1021,6 +2064,28 @@ fn docker_resource_limits(
         nano_cpus: parse_cpu_limit(&resources.cpu_limit)?,
         memory_bytes: parse_memory_limit(&resources.memory_limit)?,
     })
+}
+
+fn validate_sandbox_pids_limit(value: i64) -> CoreResult<()> {
+    if value < 0 {
+        return Err(Error::config(
+            "docker sandbox_pids_limit must be zero or greater",
+        ));
+    }
+    Ok(())
+}
+
+fn docker_pids_limit(value: i64) -> Result<Option<i64>, Status> {
+    if value < 0 {
+        return Err(Status::failed_precondition(
+            "docker sandbox_pids_limit must be zero or greater",
+        ));
+    }
+    if value == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(value))
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -1108,10 +2173,10 @@ fn sandbox_from_container_summary(
     readiness: &dyn SupervisorReadiness,
 ) -> Option<DriverSandbox> {
     let labels = summary.labels.as_ref()?;
-    let id = labels.get(SANDBOX_ID_LABEL_KEY)?.clone();
-    let name = labels.get(SANDBOX_NAME_LABEL_KEY)?.clone();
+    let id = labels.get(LABEL_SANDBOX_ID)?.clone();
+    let name = labels.get(LABEL_SANDBOX_NAME)?.clone();
     let namespace = labels
-        .get(SANDBOX_NAMESPACE_LABEL_KEY)
+        .get(LABEL_SANDBOX_NAMESPACE)
         .cloned()
         .unwrap_or_default();
 
@@ -1284,8 +2349,8 @@ fn managed_container_label_filters(
     extra_values: impl IntoIterator<Item = String>,
 ) -> HashMap<String, Vec<String>> {
     let mut values = vec![
-        format!("{MANAGED_BY_LABEL_KEY}={MANAGED_BY_LABEL_VALUE}"),
-        format!("{SANDBOX_NAMESPACE_LABEL_KEY}={sandbox_namespace}"),
+        format!("{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE}"),
+        format!("{LABEL_SANDBOX_NAMESPACE}={sandbox_namespace}"),
     ];
     values.extend(extra_values);
     label_filters(values)
@@ -1371,7 +2436,7 @@ pub(crate) async fn resolve_supervisor_bin(
     docker_config: &DockerComputeConfig,
     daemon_arch: &str,
 ) -> CoreResult<PathBuf> {
-    // Tier 1: explicit --docker-supervisor-bin / OPENSHELL_DOCKER_SUPERVISOR_BIN.
+    // Tier 1: explicit supervisor_bin in [openshell.drivers.docker].
     if let Some(path) = docker_config.supervisor_bin.clone() {
         let path = canonicalize_existing_file(&path, "docker supervisor binary")?;
         validate_linux_elf_binary(&path)?;
@@ -1431,17 +2496,34 @@ fn linux_supervisor_candidates(daemon_arch: &str) -> Vec<PathBuf> {
 }
 
 /// Pull the supervisor image (if not already local), extract
-/// `/usr/local/bin/openshell-sandbox` to a host cache keyed by the image's
-/// content digest, and return the cache path.
+/// `/openshell-sandbox` to a host cache keyed by the image's content
+/// digest, and return the cache path.
 ///
 /// The extraction is atomic: the binary is written to a sibling temp file
 /// inside the digest-keyed directory and renamed into place, so concurrent
 /// gateway starts don't observe a partial file.
 async fn extract_supervisor_bin_from_image(docker: &Docker, image: &str) -> CoreResult<PathBuf> {
+    let refresh_attempted = if supervisor_image_should_refresh(image) {
+        info!(image = image, "Refreshing mutable docker supervisor image");
+        match pull_supervisor_image(docker, image).await {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(
+                    image = image,
+                    error = %err,
+                    "failed to refresh mutable docker supervisor image; falling back to local image if present",
+                );
+                true
+            }
+        }
+    } else {
+        false
+    };
+
     // Inspect first to see if the image is already present; only pull on miss.
     let inspect = match docker.inspect_image(image).await {
         Ok(inspect) => inspect,
-        Err(err) if is_not_found_error(&err) => {
+        Err(err) if is_not_found_error(&err) && !refresh_attempted => {
             info!(image = image, "Pulling docker supervisor image");
             pull_supervisor_image(docker, image).await?;
             docker.inspect_image(image).await.map_err(|err| {
@@ -1449,6 +2531,11 @@ async fn extract_supervisor_bin_from_image(docker: &Docker, image: &str) -> Core
                     "failed to inspect docker supervisor image '{image}' after pull: {err}",
                 ))
             })?
+        }
+        Err(err) if is_not_found_error(&err) => {
+            return Err(Error::config(format!(
+                "docker supervisor image '{image}' is not present locally after refresh attempt",
+            )));
         }
         Err(err) => {
             return Err(Error::config(format!(
@@ -1528,7 +2615,7 @@ async fn extract_supervisor_binary_bytes(docker: &Docker, image: &str) -> CoreRe
             ),
             ContainerCreateBody {
                 image: Some(image.to_string()),
-                entrypoint: Some(vec!["/bin/true".to_string()]),
+                entrypoint: Some(vec![SUPERVISOR_IMAGE_BINARY_PATH.to_string()]),
                 cmd: Some(Vec::new()),
                 ..Default::default()
             },
@@ -1714,19 +2801,24 @@ pub(crate) fn validate_linux_elf_binary(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+fn docker_guest_tls_configured(docker_config: &DockerComputeConfig) -> bool {
+    docker_config.guest_tls_ca.is_some()
+        && docker_config.guest_tls_cert.is_some()
+        && docker_config.guest_tls_key.is_some()
+}
+
 pub(crate) fn docker_guest_tls_paths(
-    config: &Config,
     docker_config: &DockerComputeConfig,
 ) -> CoreResult<Option<DockerGuestTlsPaths>> {
     let tls_flags_provided = docker_config.guest_tls_ca.is_some()
         || docker_config.guest_tls_cert.is_some()
         || docker_config.guest_tls_key.is_some();
 
-    if !config.grpc_endpoint.starts_with("https://") {
+    if !docker_config.grpc_endpoint.starts_with("https://") {
         if tls_flags_provided {
             return Err(Error::config(format!(
-                "--docker-tls-ca/--docker-tls-cert/--docker-tls-key were provided but OPENSHELL_GRPC_ENDPOINT is '{}'; TLS materials require an https:// endpoint",
-                config.grpc_endpoint,
+                "guest_tls_ca/guest_tls_cert/guest_tls_key were provided but grpc_endpoint is '{}'; TLS materials require an https:// endpoint",
+                docker_config.grpc_endpoint,
             )));
         }
         return Ok(None);
@@ -1739,23 +2831,23 @@ pub(crate) fn docker_guest_tls_paths(
     ];
     if provided.iter().all(Option::is_none) {
         return Err(Error::config(
-            "docker compute driver requires --docker-tls-ca, --docker-tls-cert, and --docker-tls-key when OPENSHELL_GRPC_ENDPOINT uses https://",
+            "docker compute driver requires guest_tls_ca, guest_tls_cert, and guest_tls_key when grpc_endpoint uses https://",
         ));
     }
 
     let Some(ca) = docker_config.guest_tls_ca.clone() else {
         return Err(Error::config(
-            "--docker-tls-ca is required when Docker sandbox TLS materials are configured",
+            "guest_tls_ca is required when Docker sandbox TLS materials are configured",
         ));
     };
     let Some(cert) = docker_config.guest_tls_cert.clone() else {
         return Err(Error::config(
-            "--docker-tls-cert is required when Docker sandbox TLS materials are configured",
+            "guest_tls_cert is required when Docker sandbox TLS materials are configured",
         ));
     };
     let Some(key) = docker_config.guest_tls_key.clone() else {
         return Err(Error::config(
-            "--docker-tls-key is required when Docker sandbox TLS materials are configured",
+            "guest_tls_key is required when Docker sandbox TLS materials are configured",
         ));
     };
 
@@ -1771,6 +2863,16 @@ fn is_not_found_error(err: &BollardError) -> bool {
         err,
         BollardError::DockerResponseServerError {
             status_code: 404,
+            ..
+        }
+    )
+}
+
+fn is_conflict_error(err: &BollardError) -> bool {
+    matches!(
+        err,
+        BollardError::DockerResponseServerError {
+            status_code: 409,
             ..
         }
     )

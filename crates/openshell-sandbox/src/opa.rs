@@ -491,6 +491,15 @@ impl OpaEngine {
         &self,
         input: &NetworkInput,
     ) -> Result<(Option<regorus::Value>, u64)> {
+        let (configs, generation) = self.query_endpoint_configs_with_generation(input)?;
+        Ok((configs.into_iter().next(), generation))
+    }
+
+    /// Query all matching endpoint configs and return the policy generation used for the query.
+    pub fn query_endpoint_configs_with_generation(
+        &self,
+        input: &NetworkInput,
+    ) -> Result<(Vec<regorus::Value>, u64)> {
         let ancestor_strs: Vec<String> = input
             .ancestors
             .iter()
@@ -524,13 +533,13 @@ impl OpaEngine {
             .map_err(|e| miette::miette!("{e}"))?;
 
         let val = engine
-            .eval_rule("data.openshell.sandbox.matched_endpoint_config".into())
+            .eval_rule("data.openshell.sandbox._matching_endpoint_configs".into())
             .map_err(|e| miette::miette!("{e}"))?;
 
-        if val == regorus::Value::Undefined {
-            Ok((None, generation))
-        } else {
-            Ok((Some(val), generation))
+        match val {
+            regorus::Value::Undefined => Ok((Vec::new(), generation)),
+            regorus::Value::Array(values) => Ok((values.to_vec(), generation)),
+            other => Ok((vec![other], generation)),
         }
     }
 
@@ -545,6 +554,52 @@ impl OpaEngine {
             .query_endpoint_config(input)?
             .map(|val| get_str_array(&val, "allowed_ips"))
             .unwrap_or_default())
+    }
+
+    /// Return true when the matched endpoint is an exact declared hostname.
+    ///
+    /// This intentionally excludes wildcard and hostless endpoints. The proxy
+    /// uses this as a narrow signal that the operator explicitly declared the
+    /// destination hostname, which can safely skip the default private-IP SSRF
+    /// denial while preserving separate handling for `allowed_ips` and advisor
+    /// proposals.
+    pub fn query_exact_declared_endpoint_host(&self, input: &NetworkInput) -> Result<bool> {
+        let ancestor_strs: Vec<String> = input
+            .ancestors
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let cmdline_strs: Vec<String> = input
+            .cmdline_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let input_json = serde_json::json!({
+            "exec": {
+                "path": input.binary_path.to_string_lossy(),
+                "ancestors": ancestor_strs,
+                "cmdline_paths": cmdline_strs,
+            },
+            "network": {
+                "host": input.host,
+                "port": input.port,
+            }
+        });
+
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| miette::miette!("OPA engine lock poisoned"))?;
+
+        engine
+            .set_input_json(&input_json.to_string())
+            .map_err(|e| miette::miette!("{e}"))?;
+
+        let val = engine
+            .eval_rule("data.openshell.sandbox.exact_declared_endpoint_host".into())
+            .map_err(|e| miette::miette!("{e}"))?;
+
+        Ok(val == regorus::Value::from(true))
     }
 
     /// Clone the inner regorus engine for per-tunnel L7 evaluation.
@@ -939,6 +994,9 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
                         vec![]
                     };
                     let mut ep = serde_json::json!({"host": e.host, "ports": ports});
+                    if !e.path.is_empty() {
+                        ep["path"] = e.path.clone().into();
+                    }
                     if !e.protocol.is_empty() {
                         ep["protocol"] = e.protocol.clone().into();
                     }
@@ -961,7 +1019,14 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
                                     "method": a.map_or("", |a| &a.method),
                                     "path": a.map_or("", |a| &a.path),
                                     "command": a.map_or("", |a| &a.command),
+                                    "operation_type": a.map_or("", |a| &a.operation_type),
+                                    "operation_name": a.map_or("", |a| &a.operation_name),
                                 });
+                                if let Some(a) = a
+                                    && !a.fields.is_empty()
+                                {
+                                    allow["fields"] = a.fields.clone().into();
+                                }
                                 let query: serde_json::Map<String, serde_json::Value> = a
                                     .map(|allow| {
                                         allow
@@ -993,6 +1058,9 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
                     if !e.allowed_ips.is_empty() {
                         ep["allowed_ips"] = e.allowed_ips.clone().into();
                     }
+                    if e.advisor_proposed {
+                        ep["advisor_proposed"] = true.into();
+                    }
                     if !e.deny_rules.is_empty() {
                         let deny_rules: Vec<serde_json::Value> = e
                             .deny_rules
@@ -1007,6 +1075,15 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
                                 }
                                 if !d.command.is_empty() {
                                     deny["command"] = d.command.clone().into();
+                                }
+                                if !d.operation_type.is_empty() {
+                                    deny["operation_type"] = d.operation_type.clone().into();
+                                }
+                                if !d.operation_name.is_empty() {
+                                    deny["operation_name"] = d.operation_name.clone().into();
+                                }
+                                if !d.fields.is_empty() {
+                                    deny["fields"] = d.fields.clone().into();
                                 }
                                 let query: serde_json::Map<String, serde_json::Value> = d
                                     .query
@@ -1033,6 +1110,35 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
                     if e.allow_encoded_slash {
                         ep["allow_encoded_slash"] = true.into();
                     }
+                    if e.websocket_credential_rewrite {
+                        ep["websocket_credential_rewrite"] = true.into();
+                    }
+                    if e.request_body_credential_rewrite {
+                        ep["request_body_credential_rewrite"] = true.into();
+                    }
+                    if !e.persisted_queries.is_empty() {
+                        ep["persisted_queries"] = e.persisted_queries.clone().into();
+                    }
+                    if !e.graphql_persisted_queries.is_empty() {
+                        let persisted: serde_json::Map<String, serde_json::Value> = e
+                            .graphql_persisted_queries
+                            .iter()
+                            .map(|(key, op)| {
+                                (
+                                    key.clone(),
+                                    serde_json::json!({
+                                        "operation_type": op.operation_type,
+                                        "operation_name": op.operation_name,
+                                        "fields": op.fields,
+                                    }),
+                                )
+                            })
+                            .collect();
+                        ep["graphql_persisted_queries"] = persisted.into();
+                    }
+                    if e.graphql_max_body_bytes > 0 {
+                        ep["graphql_max_body_bytes"] = e.graphql_max_body_bytes.into();
+                    }
                     ep
                 })
                 .collect();
@@ -1040,9 +1146,20 @@ fn proto_to_opa_data_json(proto: &ProtoSandboxPolicy, entrypoint_pid: u32) -> St
                 .binaries
                 .iter()
                 .flat_map(|b| {
-                    let mut entries = vec![serde_json::json!({"path": &b.path})];
+                    // The deprecated harness bit is ignored by policy YAML, but
+                    // advisor-generated proposals use it as internal provenance.
+                    #[allow(deprecated)]
+                    let advisor_proposed = b.harness;
+                    let binary_entry = |path: &str| {
+                        let mut entry = serde_json::json!({"path": path});
+                        if advisor_proposed {
+                            entry["advisor_proposed"] = true.into();
+                        }
+                        entry
+                    };
+                    let mut entries = vec![binary_entry(&b.path)];
                     if let Some(resolved) = resolve_binary_in_container(&b.path, entrypoint_pid) {
-                        entries.push(serde_json::json!({"path": resolved}));
+                        entries.push(binary_entry(&resolved));
                     }
                     entries
                 })
@@ -1724,6 +1841,64 @@ network_policies:
                   any: ["foo-*", "bar-*"]
     binaries:
       - { path: /usr/bin/curl }
+  graphql_api:
+    name: graphql_api
+    endpoints:
+      - host: api.graphql.com
+        port: 443
+        protocol: graphql
+        enforcement: enforce
+        persisted_queries: allow_registered
+        graphql_persisted_queries:
+          abc123:
+            operation_type: query
+            operation_name: Viewer
+            fields: [viewer]
+        rules:
+          - allow:
+              operation_type: query
+              fields: [viewer, repository]
+          - allow:
+              operation_type: mutation
+              operation_name: Issue*
+              fields: [createIssue, deleteRepository]
+        deny_rules:
+          - operation_type: mutation
+            fields: [deleteRepository]
+    binaries:
+      - { path: /usr/bin/curl }
+  graphql_readonly:
+    name: graphql_readonly
+    endpoints:
+      - host: gql.readonly.com
+        port: 443
+        protocol: graphql
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - { path: /usr/bin/curl }
+  graphql_ws:
+    name: graphql_ws
+    endpoints:
+      - host: realtime.graphql.com
+        ports: [443]
+        path: "/graphql"
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: "/graphql"
+          - allow:
+              operation_type: query
+              fields: [viewer]
+          - allow:
+              operation_type: subscription
+              fields: [messageAdded]
+        deny_rules:
+          - operation_type: mutation
+    binaries:
+      - { path: /usr/bin/curl }
   l4_only:
     name: l4_only
     endpoints:
@@ -1767,6 +1942,64 @@ process:
                 "method": method,
                 "path": path,
                 "query_params": query_params
+            }
+        })
+    }
+
+    fn l7_graphql_input(host: &str, operations: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "network": { "host": host, "port": 443 },
+            "exec": {
+                "path": "/usr/bin/curl",
+                "ancestors": [],
+                "cmdline_paths": []
+            },
+            "request": {
+                "method": "POST",
+                "path": "/graphql",
+                "query_params": {},
+                "graphql": {
+                    "operations": operations
+                }
+            }
+        })
+    }
+
+    fn l7_graphql_error_input(host: &str, error: &str) -> serde_json::Value {
+        serde_json::json!({
+            "network": { "host": host, "port": 443 },
+            "exec": {
+                "path": "/usr/bin/curl",
+                "ancestors": [],
+                "cmdline_paths": []
+            },
+            "request": {
+                "method": "POST",
+                "path": "/graphql",
+                "query_params": {},
+                "graphql": {
+                    "operations": [],
+                    "error": error
+                }
+            }
+        })
+    }
+
+    fn l7_websocket_graphql_input(host: &str, operations: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "network": { "host": host, "port": 443 },
+            "exec": {
+                "path": "/usr/bin/curl",
+                "ancestors": [],
+                "cmdline_paths": []
+            },
+            "request": {
+                "method": "WEBSOCKET_TEXT",
+                "path": "/graphql",
+                "query_params": {},
+                "graphql": {
+                    "operations": operations
+                }
             }
         })
     }
@@ -1853,6 +2086,306 @@ process:
                 "{method} should be allowed with full preset"
             );
         }
+    }
+
+    #[test]
+    fn l7_graphql_query_allowed_by_field_rule() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([{
+                "operation_type": "query",
+                "operation_name": "RepoLookup",
+                "fields": ["repository"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_unlisted_field_denied() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([{
+                "operation_type": "query",
+                "fields": ["viewer", "adminAuditLog"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_batch_denied_if_any_operation_unallowed() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([
+                {
+                    "operation_type": "query",
+                    "fields": ["viewer"],
+                    "persisted_query": false
+                },
+                {
+                    "operation_type": "mutation",
+                    "operation_name": "DeleteRepo",
+                    "fields": ["deleteRepository"],
+                    "persisted_query": false
+                }
+            ]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_deny_rule_takes_precedence() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([{
+                "operation_type": "mutation",
+                "operation_name": "IssueDelete",
+                "fields": ["deleteRepository"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_registered_hash_only_query_allowed() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([{
+                "operation_type": "",
+                "operation_name": "Viewer",
+                "fields": [],
+                "persisted_query": true,
+                "persisted_query_hash": "abc123"
+            }]),
+        );
+        assert!(eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_unregistered_hash_only_query_denied() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([{
+                "operation_type": "",
+                "operation_name": "Viewer",
+                "fields": [],
+                "persisted_query": true,
+                "persisted_query_hash": "missing"
+            }]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_unregistered_hash_only_query_has_deny_reason() {
+        let engine = l7_engine();
+        let input = l7_graphql_input(
+            "api.graphql.com",
+            serde_json::json!([{
+                "operation_type": "",
+                "operation_name": "Viewer",
+                "fields": [],
+                "persisted_query": true,
+                "persisted_query_hash": "missing"
+            }]),
+        );
+        let mut eng = engine.engine.lock().unwrap();
+        eng.set_input_json(&input.to_string()).unwrap();
+        let val = eng
+            .eval_rule("data.openshell.sandbox.request_deny_reason".into())
+            .unwrap();
+        assert_eq!(
+            val,
+            regorus::Value::String("GraphQL persisted query is not registered".into())
+        );
+    }
+
+    #[test]
+    fn l7_graphql_parse_error_denied() {
+        let engine = l7_engine();
+        let input = l7_graphql_error_input("api.graphql.com", "GraphQL document parse error");
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_graphql_readonly_access_allows_query_and_denies_mutation() {
+        let engine = l7_engine();
+        let query = l7_graphql_input(
+            "gql.readonly.com",
+            serde_json::json!([{
+                "operation_type": "query",
+                "fields": ["viewer"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(eval_l7(&engine, &query));
+
+        let mutation = l7_graphql_input(
+            "gql.readonly.com",
+            serde_json::json!([{
+                "operation_type": "mutation",
+                "fields": ["createIssue"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(!eval_l7(&engine, &mutation));
+    }
+
+    #[test]
+    fn l7_websocket_graphql_subscription_allowed_by_field_rule() {
+        let engine = l7_engine();
+        let input = l7_websocket_graphql_input(
+            "realtime.graphql.com",
+            serde_json::json!([{
+                "operation_type": "subscription",
+                "operation_name": "NewMessages",
+                "fields": ["messageAdded"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_websocket_graphql_unlisted_field_denied() {
+        let engine = l7_engine();
+        let input = l7_websocket_graphql_input(
+            "realtime.graphql.com",
+            serde_json::json!([{
+                "operation_type": "query",
+                "fields": ["adminAuditLog"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_websocket_graphql_deny_rule_takes_precedence() {
+        let engine = l7_engine();
+        let input = l7_websocket_graphql_input(
+            "realtime.graphql.com",
+            serde_json::json!([{
+                "operation_type": "mutation",
+                "operation_name": "DeleteRepo",
+                "fields": ["deleteRepository"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_websocket_graphql_not_bypassed_by_generic_text_rule() {
+        let data = r#"
+network_policies:
+  graphql_ws:
+    name: graphql_ws
+    endpoints:
+      - host: realtime.graphql.com
+        ports: [443]
+        path: "/graphql"
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: "/graphql"
+          - allow:
+              method: WEBSOCKET_TEXT
+              path: "/graphql"
+          - allow:
+              operation_type: query
+              fields: [viewer]
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let data_json: serde_json::Value =
+            serde_yml::from_str(data).expect("fixture should parse as YAML");
+        let mut rego = regorus::Engine::new();
+        rego.add_policy("policy.rego".into(), TEST_POLICY.into())
+            .expect("policy should load");
+        rego.add_data_json(&data_json.to_string())
+            .expect("data should load");
+        let engine = OpaEngine {
+            engine: Mutex::new(rego),
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        let input = l7_websocket_graphql_input(
+            "realtime.graphql.com",
+            serde_json::json!([{
+                "operation_type": "query",
+                "fields": ["adminAuditLog"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_endpoint_path_scopes_rest_and_graphql_on_same_host() {
+        let data = r#"
+network_policies:
+  mixed_api:
+    name: mixed_api
+    endpoints:
+      - host: api.github.test
+        port: 443
+        path: "/repos/**"
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: "*"
+              path: "/**"
+      - host: api.github.test
+        port: 443
+        path: "/graphql"
+        protocol: graphql
+        enforcement: enforce
+        rules:
+          - allow:
+              operation_type: query
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+
+        let rest_write = l7_input("api.github.test", 443, "POST", "/repos/org/repo/issues");
+        assert!(eval_l7(&engine, &rest_write));
+
+        let graphql_query = l7_graphql_input(
+            "api.github.test",
+            serde_json::json!([{
+                "operation_type": "query",
+                "fields": ["viewer"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(eval_l7(&engine, &graphql_query));
+
+        let graphql_mutation = l7_graphql_input(
+            "api.github.test",
+            serde_json::json!([{
+                "operation_type": "mutation",
+                "fields": ["deleteRepository"],
+                "persisted_query": false
+            }]),
+        );
+        assert!(
+            !eval_l7(&engine, &graphql_mutation),
+            "REST rules on the same host must not allow a GraphQL mutation"
+        );
     }
 
     #[test]
@@ -1956,6 +2489,9 @@ process:
                             path: "/download".to_string(),
                             command: String::new(),
                             query,
+                            operation_type: String::new(),
+                            operation_name: String::new(),
+                            fields: Vec::new(),
                         }),
                     }],
                     ..Default::default()
@@ -2123,6 +2659,120 @@ process:
             .expect("endpoint config");
         let l7 = crate::l7::parse_l7_config(&config).unwrap();
         assert!(l7.allow_encoded_slash);
+    }
+
+    #[test]
+    fn l7_endpoint_config_preserves_proto_websocket_credential_rewrite() {
+        let mut network_policies = std::collections::HashMap::new();
+        network_policies.insert(
+            "gateway".to_string(),
+            NetworkPolicyRule {
+                name: "gateway".to_string(),
+                endpoints: vec![NetworkEndpoint {
+                    host: "gateway.example.com".to_string(),
+                    port: 443,
+                    protocol: "rest".to_string(),
+                    enforcement: "enforce".to_string(),
+                    access: "full".to_string(),
+                    websocket_credential_rewrite: true,
+                    ..Default::default()
+                }],
+                binaries: vec![NetworkBinary {
+                    path: "/usr/bin/node".to_string(),
+                    ..Default::default()
+                }],
+            },
+        );
+        let proto = ProtoSandboxPolicy {
+            version: 1,
+            filesystem: Some(ProtoFs {
+                include_workdir: true,
+                read_only: vec![],
+                read_write: vec![],
+            }),
+            landlock: Some(openshell_core::proto::LandlockPolicy {
+                compatibility: "best_effort".to_string(),
+            }),
+            process: Some(ProtoProc {
+                run_as_user: "sandbox".to_string(),
+                run_as_group: "sandbox".to_string(),
+            }),
+            network_policies,
+        };
+
+        let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
+        let input = NetworkInput {
+            host: "gateway.example.com".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/node"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        let config = engine
+            .query_endpoint_config(&input)
+            .unwrap()
+            .expect("endpoint config");
+        let l7 = crate::l7::parse_l7_config(&config).unwrap();
+        assert!(l7.websocket_credential_rewrite);
+    }
+
+    #[test]
+    fn l7_endpoint_config_preserves_proto_request_body_credential_rewrite() {
+        let mut network_policies = std::collections::HashMap::new();
+        network_policies.insert(
+            "slack".to_string(),
+            NetworkPolicyRule {
+                name: "slack".to_string(),
+                endpoints: vec![NetworkEndpoint {
+                    host: "slack.com".to_string(),
+                    port: 443,
+                    protocol: "rest".to_string(),
+                    enforcement: "enforce".to_string(),
+                    access: "read-write".to_string(),
+                    request_body_credential_rewrite: true,
+                    ..Default::default()
+                }],
+                binaries: vec![NetworkBinary {
+                    path: "/usr/bin/node".to_string(),
+                    ..Default::default()
+                }],
+            },
+        );
+        let proto = ProtoSandboxPolicy {
+            version: 1,
+            filesystem: Some(ProtoFs {
+                include_workdir: true,
+                read_only: vec![],
+                read_write: vec![],
+            }),
+            landlock: Some(openshell_core::proto::LandlockPolicy {
+                compatibility: "best_effort".to_string(),
+            }),
+            process: Some(ProtoProc {
+                run_as_user: "sandbox".to_string(),
+                run_as_group: "sandbox".to_string(),
+            }),
+            network_policies,
+        };
+
+        let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
+        let input = NetworkInput {
+            host: "slack.com".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/node"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        let config = engine
+            .query_endpoint_config(&input)
+            .unwrap()
+            .expect("endpoint config");
+        let l7 = crate::l7::parse_l7_config(&config).unwrap();
+        assert!(l7.request_body_credential_rewrite);
     }
 
     #[test]
@@ -2845,6 +3495,13 @@ network_policies:
       - { host: api.github.com, port: 443 }
     binaries:
       - { path: /usr/bin/curl }
+  # Wildcard host endpoint should not count as an exact declared hostname.
+  wildcard_api:
+    name: wildcard_api
+    endpoints:
+      - { host: "*.corp.net", port: 443 }
+    binaries:
+      - { path: /usr/bin/curl }
 filesystem_policy:
   include_workdir: true
   read_only: []
@@ -2944,6 +3601,180 @@ process:
         };
         let ips = engine.query_allowed_ips(&input).unwrap();
         assert!(ips.is_empty(), "Mode 1 should return no allowed_ips");
+    }
+
+    #[test]
+    fn exact_declared_endpoint_host_true_for_l4_host_only() {
+        let engine = allowed_ips_engine();
+        let input = NetworkInput {
+            host: "api.github.com".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        assert!(engine.query_endpoint_config(&input).unwrap().is_none());
+        assert!(engine.query_exact_declared_endpoint_host(&input).unwrap());
+    }
+
+    #[test]
+    fn exact_declared_endpoint_host_true_for_host_with_allowed_ips() {
+        let engine = allowed_ips_engine();
+        let input = NetworkInput {
+            host: "my-service.corp.net".into(),
+            port: 8080,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        assert!(engine.query_exact_declared_endpoint_host(&input).unwrap());
+    }
+
+    #[test]
+    fn exact_declared_endpoint_host_false_for_hostless_allowed_ips() {
+        let engine = allowed_ips_engine();
+        let input = NetworkInput {
+            host: "anything.example.com".into(),
+            port: 9443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        assert!(!engine.query_exact_declared_endpoint_host(&input).unwrap());
+    }
+
+    #[test]
+    fn exact_declared_endpoint_host_false_for_wildcard_host() {
+        let engine = allowed_ips_engine();
+        let input = NetworkInput {
+            host: "api.corp.net".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        let decision = engine.evaluate_network(&input).unwrap();
+        assert!(decision.allowed, "wildcard endpoint should still allow");
+        assert!(!engine.query_exact_declared_endpoint_host(&input).unwrap());
+    }
+
+    #[test]
+    fn exact_declared_endpoint_host_false_for_advisor_proposed_binary() {
+        let mut network_policies = std::collections::HashMap::new();
+        let mut proposal_binary = NetworkBinary {
+            path: "/usr/bin/curl".to_string(),
+            ..Default::default()
+        };
+        #[allow(deprecated)]
+        {
+            proposal_binary.harness = true;
+        }
+        network_policies.insert(
+            "allow_mcp_internal_corp_example_com_8443".to_string(),
+            NetworkPolicyRule {
+                name: "allow_mcp_internal_corp_example_com_8443".to_string(),
+                endpoints: vec![NetworkEndpoint {
+                    host: "mcp-internal.corp.example.com".to_string(),
+                    port: 8443,
+                    ..Default::default()
+                }],
+                binaries: vec![proposal_binary],
+            },
+        );
+        let proto = ProtoSandboxPolicy {
+            version: 1,
+            filesystem: Some(ProtoFs {
+                include_workdir: true,
+                read_only: vec![],
+                read_write: vec![],
+            }),
+            landlock: Some(openshell_core::proto::LandlockPolicy {
+                compatibility: "best_effort".to_string(),
+            }),
+            process: Some(ProtoProc {
+                run_as_user: "sandbox".to_string(),
+                run_as_group: "sandbox".to_string(),
+            }),
+            network_policies,
+        };
+        let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
+        let input = NetworkInput {
+            host: "mcp-internal.corp.example.com".into(),
+            port: 8443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        let decision = engine.evaluate_network(&input).unwrap();
+        assert!(
+            decision.allowed,
+            "advisor proposal should still allow at OPA L4"
+        );
+        assert!(!engine.query_exact_declared_endpoint_host(&input).unwrap());
+    }
+
+    #[test]
+    fn exact_declared_endpoint_host_false_for_advisor_proposed_endpoint() {
+        let mut network_policies = std::collections::HashMap::new();
+        network_policies.insert(
+            "app-api".to_string(),
+            NetworkPolicyRule {
+                name: "app-api".to_string(),
+                endpoints: vec![NetworkEndpoint {
+                    host: "internal-admin.local".to_string(),
+                    port: 443,
+                    ports: vec![443],
+                    advisor_proposed: true,
+                    ..Default::default()
+                }],
+                binaries: vec![NetworkBinary {
+                    path: "/usr/bin/python".to_string(),
+                    ..Default::default()
+                }],
+            },
+        );
+        let proto = ProtoSandboxPolicy {
+            version: 1,
+            filesystem: Some(ProtoFs {
+                include_workdir: true,
+                read_only: vec![],
+                read_write: vec![],
+            }),
+            landlock: Some(openshell_core::proto::LandlockPolicy {
+                compatibility: "best_effort".to_string(),
+            }),
+            process: Some(ProtoProc {
+                run_as_user: "sandbox".to_string(),
+                run_as_group: "sandbox".to_string(),
+            }),
+            network_policies,
+        };
+        let engine = OpaEngine::from_proto(&proto).expect("engine from proto");
+        let input = NetworkInput {
+            host: "internal-admin.local".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/python"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+
+        let decision = engine.evaluate_network(&input).unwrap();
+        assert!(decision.allowed, "policy should still allow at OPA L4");
+        assert!(
+            !engine.query_exact_declared_endpoint_host(&input).unwrap(),
+            "advisor endpoint provenance should block exact-host SSRF trust"
+        );
     }
 
     #[test]
@@ -3399,6 +4230,69 @@ network_policies:
         };
         let decision = engine.evaluate_network(&input).unwrap();
         assert!(!decision.allowed, "Wildcard host on wrong port should deny");
+    }
+
+    #[test]
+    fn wildcard_host_intra_label_matches() {
+        // First-label intra-label wildcard: `*` matches the variable prefix
+        // within a single DNS label. Locks validator/runtime alignment for
+        // the pattern accepted by `validate_host_wildcard`.
+        let data = r#"
+network_policies:
+  intra_label:
+    name: intra_label
+    endpoints:
+      - { host: "*-aiplatform.googleapis.com", port: 443 }
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let input = NetworkInput {
+            host: "us-central1-aiplatform.googleapis.com".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let decision = engine.evaluate_network(&input).unwrap();
+        assert!(
+            decision.allowed,
+            "*-aiplatform.googleapis.com should match us-central1-aiplatform.googleapis.com: {}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn wildcard_host_intra_label_does_not_cross_dot() {
+        // `glob.match(..., ["."])` treats `.` as a label boundary that `*`
+        // cannot cross. `*-aiplatform.googleapis.com` must not match a host
+        // whose first label is `us-central1` and where `aiplatform` is a
+        // separate label.
+        let data = r#"
+network_policies:
+  intra_label:
+    name: intra_label
+    endpoints:
+      - { host: "*-aiplatform.googleapis.com", port: 443 }
+    binaries:
+      - { path: /usr/bin/curl }
+"#;
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let input = NetworkInput {
+            host: "us-central1.aiplatform.googleapis.com".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/curl"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let decision = engine.evaluate_network(&input).unwrap();
+        assert!(
+            !decision.allowed,
+            "*-aiplatform.googleapis.com must NOT match us-central1.aiplatform.googleapis.com \
+             (would cross a `.` boundary)"
+        );
     }
 
     #[test]
@@ -3932,6 +4826,25 @@ network_policies:
         );
     }
 
+    #[test]
+    fn deny_reason_collapses_endpoint_misses() {
+        let engine = test_engine();
+        let input = NetworkInput {
+            host: "not-configured.example.com".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/local/bin/claude"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let decision = engine.evaluate_network(&input).unwrap();
+        assert!(!decision.allowed);
+        assert_eq!(
+            decision.reason,
+            "endpoint not-configured.example.com:443 is not allowed by any policy"
+        );
+    }
+
     /// Check if symlink resolution through `/proc/<pid>/root/` actually works.
     /// Creates a real symlink in a tempdir and attempts to resolve it via
     /// the procfs root path. This catches environments where the probe path
@@ -4214,5 +5127,42 @@ network_policies:
             "After reload with PID, resolved path should be allowed: {}",
             decision.reason
         );
+    }
+
+    #[test]
+    fn l7_head_allowed_where_get_is_allowed() {
+        let engine = l7_engine();
+        let input = l7_input("api.example.com", 8080, "HEAD", "/repos/myorg/foo");
+        assert!(eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_head_denied_when_only_post_allowed() {
+        let engine = OpaEngine::from_strings(
+            TEST_POLICY,
+            "network_policies:\n  p:\n    name: p\n    endpoints:\n      - host: h.test\n        port: 80\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow: {method: POST, path: \"/\"}\n    binaries:\n      - {path: /usr/bin/curl}\n",
+        )
+        .unwrap();
+        let input = l7_input("h.test", 80, "HEAD", "/");
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_options_not_implicitly_allowed_by_get() {
+        let engine = l7_engine();
+        let input = l7_input("api.example.com", 8080, "OPTIONS", "/repos/myorg/foo");
+        assert!(!eval_l7(&engine, &input));
+    }
+
+    #[test]
+    fn l7_head_blocked_by_deny_rule_targeting_get() {
+        // deny_rules use method_matches() too; a deny on GET must also block HEAD.
+        let engine = OpaEngine::from_strings(
+            TEST_POLICY,
+            "network_policies:\n  p:\n    name: p\n    endpoints:\n      - host: h.test\n        port: 80\n        protocol: rest\n        enforcement: enforce\n        access: full\n        deny_rules:\n          - method: GET\n            path: \"/protected\"\n    binaries:\n      - {path: /usr/bin/curl}\n",
+        )
+        .unwrap();
+        let input = l7_input("h.test", 80, "HEAD", "/protected");
+        assert!(!eval_l7(&engine, &input));
     }
 }

@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 usage() {
-  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|cluster|supervisor-output|all>" >&2
+  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|all>" >&2
 }
 
 normalize_arch() {
@@ -21,9 +21,22 @@ normalize_arch() {
 }
 
 target_triple() {
+  local libc=${2:-gnu}
   case "$1" in
-    amd64) echo "x86_64-unknown-linux-gnu" ;;
-    arm64) echo "aarch64-unknown-linux-gnu" ;;
+    amd64)
+      if [[ "$libc" == "musl" ]]; then
+        echo "x86_64-unknown-linux-musl"
+      else
+        echo "x86_64-unknown-linux-gnu"
+      fi
+      ;;
+    arm64)
+      if [[ "$libc" == "musl" ]]; then
+        echo "aarch64-unknown-linux-musl"
+      else
+        echo "aarch64-unknown-linux-gnu"
+      fi
+      ;;
     *)
       echo "unsupported architecture: $1" >&2
       exit 1
@@ -70,11 +83,11 @@ components_for_target() {
     gateway)
       echo "gateway"
       ;;
-    sandbox|supervisor|cluster|supervisor-output)
-      echo "sandbox"
+    sandbox|supervisor|supervisor-output)
+      echo "supervisor"
       ;;
     all)
-      echo "gateway sandbox"
+      echo "gateway supervisor"
       ;;
     *)
       usage
@@ -88,10 +101,12 @@ resolve_component() {
     gateway)
       crate=openshell-server
       binary=openshell-gateway
+      target_libc=gnu
       ;;
-    sandbox)
+    supervisor)
       crate=openshell-sandbox
       binary=openshell-sandbox
+      target_libc=musl
       ;;
     *)
       echo "unsupported binary component: $1" >&2
@@ -126,18 +141,32 @@ build_component_for_arch() {
   local stage
   local features
   local cargo_subcommand
+  local build_target
   local current_host_os
   local current_host_arch
 
   resolve_component "$component"
-  target="$(target_triple "$arch")"
+  target="$(target_triple "$arch" "$target_libc")"
   stage="${ROOT}/deploy/docker/.build/prebuilt-binaries/${arch}"
   features="${EXTRA_CARGO_FEATURES:-openshell-core/dev-settings}"
+  if [[ "$component" == "gateway" && " ${features} " != *" bundled-z3 "* ]]; then
+    features="${features} bundled-z3"
+  fi
   current_host_os="$(host_os)"
   current_host_arch="$(host_arch)"
 
   cargo_subcommand=(cargo build)
-  if [[ "$current_host_os" != "Linux" || "$current_host_arch" != "$arch" ]]; then
+  build_target="$target"
+
+  if [[ "$component" == "gateway" ]]; then
+    if command -v cargo-zigbuild >/dev/null 2>&1 || mise which cargo-zigbuild >/dev/null 2>&1; then
+      cargo_subcommand=(cargo zigbuild)
+      build_target="${target}.2.31"
+    else
+      echo "Error: cargo-zigbuild + zig are required to build ${binary} with the glibc 2.31 floor." >&2
+      exit 1
+    fi
+  elif [[ "$current_host_os" != "Linux" || "$current_host_arch" != "$arch" ]]; then
     if command -v cargo-zigbuild >/dev/null 2>&1 || mise which cargo-zigbuild >/dev/null 2>&1; then
       cargo_subcommand=(cargo zigbuild)
     else
@@ -148,12 +177,12 @@ build_component_for_arch() {
     fi
   fi
 
-  echo "Building ${binary} for linux/${arch} (${target})..."
+  echo "Building ${binary} for linux/${arch} (${build_target})..."
   mise x -- rustup target add "$target" >/dev/null 2>&1 || true
 
   args=(
     --release
-    --target "$target"
+    --target "$build_target"
     -p "$crate"
     --bin "$binary"
   )
@@ -188,7 +217,8 @@ trap restore_workspace_version EXIT
 
 patch_workspace_version
 
-mapfile -t arches < <(detect_arches)
+arches=()
+while IFS= read -r _a; do arches+=("$_a"); done < <(detect_arches)
 read -r -a components <<< "$(components_for_target "$target")"
 
 for arch in "${arches[@]}"; do

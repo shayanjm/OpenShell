@@ -3,30 +3,45 @@
 
 //! gRPC service implementation.
 
+mod auth_rpc;
 pub mod policy;
-mod provider;
+pub mod provider;
 mod sandbox;
+mod service;
 mod validation;
 
 use openshell_core::proto::{
     ApproveAllDraftChunksRequest, ApproveAllDraftChunksResponse, ApproveDraftChunkRequest,
-    ApproveDraftChunkResponse, ClearDraftChunksRequest, ClearDraftChunksResponse,
-    CreateProviderRequest, CreateSandboxRequest, CreateSshSessionRequest, CreateSshSessionResponse,
+    ApproveDraftChunkResponse, AttachSandboxProviderRequest, AttachSandboxProviderResponse,
+    ClearDraftChunksRequest, ClearDraftChunksResponse, ConfigureProviderRefreshRequest,
+    ConfigureProviderRefreshResponse, CreateProviderRequest, CreateSandboxRequest,
+    CreateSshSessionRequest, CreateSshSessionResponse, DeleteProviderProfileRequest,
+    DeleteProviderProfileResponse, DeleteProviderRefreshRequest, DeleteProviderRefreshResponse,
     DeleteProviderRequest, DeleteProviderResponse, DeleteSandboxRequest, DeleteSandboxResponse,
-    EditDraftChunkRequest, EditDraftChunkResponse, ExecSandboxEvent, ExecSandboxRequest,
-    GatewayMessage, GetDraftHistoryRequest, GetDraftHistoryResponse, GetDraftPolicyRequest,
-    GetDraftPolicyResponse, GetGatewayConfigRequest, GetGatewayConfigResponse, GetProviderRequest,
+    DeleteServiceRequest, DeleteServiceResponse, DetachSandboxProviderRequest,
+    DetachSandboxProviderResponse, EditDraftChunkRequest, EditDraftChunkResponse, ExecSandboxEvent,
+    ExecSandboxInput, ExecSandboxRequest, ExposeServiceRequest, GatewayMessage,
+    GetDraftHistoryRequest, GetDraftHistoryResponse, GetDraftPolicyRequest, GetDraftPolicyResponse,
+    GetGatewayConfigRequest, GetGatewayConfigResponse, GetProviderProfileRequest,
+    GetProviderRefreshStatusRequest, GetProviderRefreshStatusResponse, GetProviderRequest,
     GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxLogsRequest,
     GetSandboxLogsResponse, GetSandboxPolicyStatusRequest, GetSandboxPolicyStatusResponse,
     GetSandboxProviderEnvironmentRequest, GetSandboxProviderEnvironmentResponse, GetSandboxRequest,
-    HealthRequest, HealthResponse, ListProvidersRequest, ListProvidersResponse,
-    ListSandboxPoliciesRequest, ListSandboxPoliciesResponse, ListSandboxesRequest,
-    ListSandboxesResponse, ProviderResponse, PushSandboxLogsRequest, PushSandboxLogsResponse,
+    GetServiceRequest, HealthRequest, HealthResponse, ImportProviderProfilesRequest,
+    ImportProviderProfilesResponse, IssueSandboxTokenRequest, IssueSandboxTokenResponse,
+    LintProviderProfilesRequest, LintProviderProfilesResponse, ListProviderProfilesRequest,
+    ListProviderProfilesResponse, ListProvidersRequest, ListProvidersResponse,
+    ListSandboxPoliciesRequest, ListSandboxPoliciesResponse, ListSandboxProvidersRequest,
+    ListSandboxProvidersResponse, ListSandboxesRequest, ListSandboxesResponse, ListServicesRequest,
+    ListServicesResponse, ProviderProfileResponse, ProviderResponse, PushSandboxLogsRequest,
+    PushSandboxLogsResponse, RefreshSandboxTokenRequest, RefreshSandboxTokenResponse,
     RejectDraftChunkRequest, RejectDraftChunkResponse, RelayFrame, ReportPolicyStatusRequest,
-    ReportPolicyStatusResponse, RevokeSshSessionRequest, RevokeSshSessionResponse, SandboxResponse,
-    SandboxStreamEvent, ServiceStatus, SubmitPolicyAnalysisRequest, SubmitPolicyAnalysisResponse,
-    SupervisorMessage, UndoDraftChunkRequest, UndoDraftChunkResponse, UpdateConfigRequest,
-    UpdateConfigResponse, UpdateProviderRequest, WatchSandboxRequest, open_shell_server::OpenShell,
+    ReportPolicyStatusResponse, RevokeSshSessionRequest, RevokeSshSessionResponse,
+    RotateProviderCredentialRequest, RotateProviderCredentialResponse, SandboxResponse,
+    SandboxStreamEvent, ServiceEndpointResponse, ServiceStatus, SubmitPolicyAnalysisRequest,
+    SubmitPolicyAnalysisResponse, SupervisorMessage, TcpForwardFrame, UndoDraftChunkRequest,
+    UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse, UpdateProviderRequest,
+    WatchSandboxRequest, open_shell_server::OpenShell,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,6 +51,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::ServerState;
+use openshell_server_macros::rpc_authz;
 
 // ---------------------------------------------------------------------------
 // Public re-exports
@@ -53,6 +69,29 @@ pub const MAX_PAGE_SIZE: u32 = 1000;
 /// otherwise returns the smaller of `raw` and `max`.
 pub fn clamp_limit(raw: u32, default: u32, max: u32) -> u32 {
     if raw == 0 { default } else { raw.min(max) }
+}
+
+/// Map a `PersistenceError` to an appropriate gRPC `Status`.
+///
+/// CAS conflicts (optimistic concurrency failures) are mapped to `ABORTED`
+/// to signal that the client should retry with fresh data. Other persistence
+/// errors are mapped to `INTERNAL`.
+pub fn persistence_error_to_status(
+    err: crate::persistence::PersistenceError,
+    operation: &str,
+) -> Status {
+    use crate::persistence::PersistenceError;
+
+    match err {
+        PersistenceError::Conflict {
+            current_resource_version,
+        } => Status::aborted(format!(
+            "{} failed due to concurrent modification (current resource_version: {})",
+            operation,
+            current_resource_version.map_or_else(|| "unknown".to_string(), |v| v.to_string())
+        )),
+        other => Status::internal(format!("{operation} failed: {other}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +133,10 @@ const MAX_PROVIDER_CONFIG_ENTRIES: usize = 64;
 struct StoredSettings {
     revision: u64,
     settings: BTreeMap<String, StoredSettingValue>,
+    /// Database `resource_version` for CAS. Not persisted in the JSON payload;
+    /// loaded from `ObjectRecord` and used for optimistic concurrency control.
+    #[serde(skip)]
+    resource_version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,11 +152,6 @@ enum StoredSettingValue {
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------
-
-fn current_time_ms() -> Result<i64, std::time::SystemTimeError> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    Ok(i64::try_from(now.as_millis()).unwrap_or(i64::MAX))
-}
 
 /// Validate that object metadata is present and contains required fields.
 ///
@@ -151,8 +189,10 @@ impl OpenShellService {
 // Trait impl — thin delegation to submodules
 // ---------------------------------------------------------------------------
 
+#[rpc_authz(service = "openshell.v1.OpenShell")]
 #[tonic::async_trait]
 impl OpenShell for OpenShellService {
+    #[rpc_auth(auth = "unauthenticated")]
     async fn health(
         &self,
         _request: Request<HealthRequest>,
@@ -165,6 +205,7 @@ impl OpenShell for OpenShellService {
 
     // --- Sandbox lifecycle ---
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
     async fn create_sandbox(
         &self,
         request: Request<CreateSandboxRequest>,
@@ -174,6 +215,7 @@ impl OpenShell for OpenShellService {
 
     type WatchSandboxStream = ReceiverStream<Result<SandboxStreamEvent, Status>>;
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
     async fn watch_sandbox(
         &self,
         request: Request<WatchSandboxRequest>,
@@ -181,6 +223,7 @@ impl OpenShell for OpenShellService {
         sandbox::handle_watch_sandbox(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
     async fn get_sandbox(
         &self,
         request: Request<GetSandboxRequest>,
@@ -188,6 +231,7 @@ impl OpenShell for OpenShellService {
         sandbox::handle_get_sandbox(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
     async fn list_sandboxes(
         &self,
         request: Request<ListSandboxesRequest>,
@@ -195,6 +239,31 @@ impl OpenShell for OpenShellService {
         sandbox::handle_list_sandboxes(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
+    async fn list_sandbox_providers(
+        &self,
+        request: Request<ListSandboxProvidersRequest>,
+    ) -> Result<Response<ListSandboxProvidersResponse>, Status> {
+        sandbox::handle_list_sandbox_providers(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
+    async fn attach_sandbox_provider(
+        &self,
+        request: Request<AttachSandboxProviderRequest>,
+    ) -> Result<Response<AttachSandboxProviderResponse>, Status> {
+        sandbox::handle_attach_sandbox_provider(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
+    async fn detach_sandbox_provider(
+        &self,
+        request: Request<DetachSandboxProviderRequest>,
+    ) -> Result<Response<DetachSandboxProviderResponse>, Status> {
+        sandbox::handle_detach_sandbox_provider(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
     async fn delete_sandbox(
         &self,
         request: Request<DeleteSandboxRequest>,
@@ -206,6 +275,7 @@ impl OpenShell for OpenShellService {
 
     type ExecSandboxStream = ReceiverStream<Result<ExecSandboxEvent, Status>>;
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
     async fn exec_sandbox(
         &self,
         request: Request<ExecSandboxRequest>,
@@ -213,8 +283,30 @@ impl OpenShell for OpenShellService {
         sandbox::handle_exec_sandbox(&self.state, request).await
     }
 
+    type ForwardTcpStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<TcpForwardFrame, Status>> + Send + 'static>>;
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
+    async fn forward_tcp(
+        &self,
+        request: Request<tonic::Streaming<TcpForwardFrame>>,
+    ) -> Result<Response<Self::ForwardTcpStream>, Status> {
+        sandbox::handle_forward_tcp(&self.state, request).await
+    }
+
+    type ExecSandboxInteractiveStream = ReceiverStream<Result<ExecSandboxEvent, Status>>;
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
+    async fn exec_sandbox_interactive(
+        &self,
+        request: Request<tonic::Streaming<ExecSandboxInput>>,
+    ) -> Result<Response<Self::ExecSandboxInteractiveStream>, Status> {
+        sandbox::handle_exec_sandbox_interactive(&self.state, request).await
+    }
+
     // --- SSH sessions ---
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
     async fn create_ssh_session(
         &self,
         request: Request<CreateSshSessionRequest>,
@@ -222,6 +314,39 @@ impl OpenShell for OpenShellService {
         sandbox::handle_create_ssh_session(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
+    async fn expose_service(
+        &self,
+        request: Request<ExposeServiceRequest>,
+    ) -> Result<Response<ServiceEndpointResponse>, Status> {
+        service::handle_expose_service(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
+    async fn get_service(
+        &self,
+        request: Request<GetServiceRequest>,
+    ) -> Result<Response<ServiceEndpointResponse>, Status> {
+        service::handle_get_service(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
+    async fn list_services(
+        &self,
+        request: Request<ListServicesRequest>,
+    ) -> Result<Response<ListServicesResponse>, Status> {
+        service::handle_list_services(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
+    async fn delete_service(
+        &self,
+        request: Request<DeleteServiceRequest>,
+    ) -> Result<Response<DeleteServiceResponse>, Status> {
+        service::handle_delete_service(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "sandbox:write", role = "user")]
     async fn revoke_ssh_session(
         &self,
         request: Request<RevokeSshSessionRequest>,
@@ -231,6 +356,7 @@ impl OpenShell for OpenShellService {
 
     // --- Providers ---
 
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
     async fn create_provider(
         &self,
         request: Request<CreateProviderRequest>,
@@ -238,6 +364,7 @@ impl OpenShell for OpenShellService {
         provider::handle_create_provider(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "provider:read", role = "user")]
     async fn get_provider(
         &self,
         request: Request<GetProviderRequest>,
@@ -245,6 +372,7 @@ impl OpenShell for OpenShellService {
         provider::handle_get_provider(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "provider:read", role = "user")]
     async fn list_providers(
         &self,
         request: Request<ListProvidersRequest>,
@@ -252,6 +380,39 @@ impl OpenShell for OpenShellService {
         provider::handle_list_providers(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "provider:read", role = "user")]
+    async fn list_provider_profiles(
+        &self,
+        request: Request<ListProviderProfilesRequest>,
+    ) -> Result<Response<ListProviderProfilesResponse>, Status> {
+        provider::handle_list_provider_profiles(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:read", role = "user")]
+    async fn get_provider_profile(
+        &self,
+        request: Request<GetProviderProfileRequest>,
+    ) -> Result<Response<ProviderProfileResponse>, Status> {
+        provider::handle_get_provider_profile(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
+    async fn import_provider_profiles(
+        &self,
+        request: Request<ImportProviderProfilesRequest>,
+    ) -> Result<Response<ImportProviderProfilesResponse>, Status> {
+        provider::handle_import_provider_profiles(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:read", role = "user")]
+    async fn lint_provider_profiles(
+        &self,
+        request: Request<LintProviderProfilesRequest>,
+    ) -> Result<Response<LintProviderProfilesResponse>, Status> {
+        provider::handle_lint_provider_profiles(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
     async fn update_provider(
         &self,
         request: Request<UpdateProviderRequest>,
@@ -259,6 +420,39 @@ impl OpenShell for OpenShellService {
         provider::handle_update_provider(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "provider:read", role = "user")]
+    async fn get_provider_refresh_status(
+        &self,
+        request: Request<GetProviderRefreshStatusRequest>,
+    ) -> Result<Response<GetProviderRefreshStatusResponse>, Status> {
+        provider::handle_get_provider_refresh_status(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
+    async fn configure_provider_refresh(
+        &self,
+        request: Request<ConfigureProviderRefreshRequest>,
+    ) -> Result<Response<ConfigureProviderRefreshResponse>, Status> {
+        provider::handle_configure_provider_refresh(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
+    async fn rotate_provider_credential(
+        &self,
+        request: Request<RotateProviderCredentialRequest>,
+    ) -> Result<Response<RotateProviderCredentialResponse>, Status> {
+        provider::handle_rotate_provider_credential(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
+    async fn delete_provider_refresh(
+        &self,
+        request: Request<DeleteProviderRefreshRequest>,
+    ) -> Result<Response<DeleteProviderRefreshResponse>, Status> {
+        provider::handle_delete_provider_refresh(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
     async fn delete_provider(
         &self,
         request: Request<DeleteProviderRequest>,
@@ -266,8 +460,17 @@ impl OpenShell for OpenShellService {
         provider::handle_delete_provider(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "provider:write", role = "admin")]
+    async fn delete_provider_profile(
+        &self,
+        request: Request<DeleteProviderProfileRequest>,
+    ) -> Result<Response<DeleteProviderProfileResponse>, Status> {
+        provider::handle_delete_provider_profile(&self.state, request).await
+    }
+
     // --- Config / Policy ---
 
+    #[rpc_auth(auth = "dual", scope = "config:read", role = "user")]
     async fn get_sandbox_config(
         &self,
         request: Request<GetSandboxConfigRequest>,
@@ -275,6 +478,7 @@ impl OpenShell for OpenShellService {
         policy::handle_get_sandbox_config(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:read", role = "user")]
     async fn get_gateway_config(
         &self,
         request: Request<GetGatewayConfigRequest>,
@@ -282,6 +486,7 @@ impl OpenShell for OpenShellService {
         policy::handle_get_gateway_config(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "sandbox")]
     async fn get_sandbox_provider_environment(
         &self,
         request: Request<GetSandboxProviderEnvironmentRequest>,
@@ -289,6 +494,7 @@ impl OpenShell for OpenShellService {
         policy::handle_get_sandbox_provider_environment(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "dual", scope = "config:write", role = "admin")]
     async fn update_config(
         &self,
         request: Request<UpdateConfigRequest>,
@@ -296,6 +502,7 @@ impl OpenShell for OpenShellService {
         policy::handle_update_config(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
     async fn get_sandbox_policy_status(
         &self,
         request: Request<GetSandboxPolicyStatusRequest>,
@@ -303,6 +510,7 @@ impl OpenShell for OpenShellService {
         policy::handle_get_sandbox_policy_status(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
     async fn list_sandbox_policies(
         &self,
         request: Request<ListSandboxPoliciesRequest>,
@@ -310,6 +518,7 @@ impl OpenShell for OpenShellService {
         policy::handle_list_sandbox_policies(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "sandbox")]
     async fn report_policy_status(
         &self,
         request: Request<ReportPolicyStatusRequest>,
@@ -319,6 +528,7 @@ impl OpenShell for OpenShellService {
 
     // --- Sandbox logs ---
 
+    #[rpc_auth(auth = "bearer", scope = "sandbox:read", role = "user")]
     async fn get_sandbox_logs(
         &self,
         request: Request<GetSandboxLogsRequest>,
@@ -326,6 +536,7 @@ impl OpenShell for OpenShellService {
         policy::handle_get_sandbox_logs(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "sandbox")]
     async fn push_sandbox_logs(
         &self,
         request: Request<tonic::Streaming<PushSandboxLogsRequest>>,
@@ -335,6 +546,7 @@ impl OpenShell for OpenShellService {
 
     // --- Draft policy recommendations ---
 
+    #[rpc_auth(auth = "sandbox")]
     async fn submit_policy_analysis(
         &self,
         request: Request<SubmitPolicyAnalysisRequest>,
@@ -342,6 +554,7 @@ impl OpenShell for OpenShellService {
         policy::handle_submit_policy_analysis(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "dual", scope = "config:read", role = "user")]
     async fn get_draft_policy(
         &self,
         request: Request<GetDraftPolicyRequest>,
@@ -349,6 +562,7 @@ impl OpenShell for OpenShellService {
         policy::handle_get_draft_policy(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:write", role = "admin")]
     async fn approve_draft_chunk(
         &self,
         request: Request<ApproveDraftChunkRequest>,
@@ -356,6 +570,7 @@ impl OpenShell for OpenShellService {
         policy::handle_approve_draft_chunk(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:write", role = "admin")]
     async fn reject_draft_chunk(
         &self,
         request: Request<RejectDraftChunkRequest>,
@@ -363,6 +578,7 @@ impl OpenShell for OpenShellService {
         policy::handle_reject_draft_chunk(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:write", role = "admin")]
     async fn approve_all_draft_chunks(
         &self,
         request: Request<ApproveAllDraftChunksRequest>,
@@ -370,6 +586,7 @@ impl OpenShell for OpenShellService {
         policy::handle_approve_all_draft_chunks(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:write", role = "admin")]
     async fn edit_draft_chunk(
         &self,
         request: Request<EditDraftChunkRequest>,
@@ -377,6 +594,7 @@ impl OpenShell for OpenShellService {
         policy::handle_edit_draft_chunk(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:write", role = "admin")]
     async fn undo_draft_chunk(
         &self,
         request: Request<UndoDraftChunkRequest>,
@@ -384,6 +602,7 @@ impl OpenShell for OpenShellService {
         policy::handle_undo_draft_chunk(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:write", role = "admin")]
     async fn clear_draft_chunks(
         &self,
         request: Request<ClearDraftChunksRequest>,
@@ -391,6 +610,7 @@ impl OpenShell for OpenShellService {
         policy::handle_clear_draft_chunks(&self.state, request).await
     }
 
+    #[rpc_auth(auth = "bearer", scope = "config:read", role = "user")]
     async fn get_draft_history(
         &self,
         request: Request<GetDraftHistoryRequest>,
@@ -398,11 +618,30 @@ impl OpenShell for OpenShellService {
         policy::handle_get_draft_history(&self.state, request).await
     }
 
+    // --- Sandbox identity ---
+
+    #[rpc_auth(auth = "sandbox")]
+    async fn issue_sandbox_token(
+        &self,
+        request: Request<IssueSandboxTokenRequest>,
+    ) -> Result<Response<IssueSandboxTokenResponse>, Status> {
+        auth_rpc::handle_issue_sandbox_token(&self.state, request).await
+    }
+
+    #[rpc_auth(auth = "sandbox")]
+    async fn refresh_sandbox_token(
+        &self,
+        request: Request<RefreshSandboxTokenRequest>,
+    ) -> Result<Response<RefreshSandboxTokenResponse>, Status> {
+        auth_rpc::handle_refresh_sandbox_token(&self.state, request).await
+    }
+
     // --- Supervisor session ---
 
     type ConnectSupervisorStream =
         Pin<Box<dyn tokio_stream::Stream<Item = Result<GatewayMessage, Status>> + Send + 'static>>;
 
+    #[rpc_auth(auth = "sandbox")]
     async fn connect_supervisor(
         &self,
         request: Request<tonic::Streaming<SupervisorMessage>>,
@@ -413,12 +652,52 @@ impl OpenShell for OpenShellService {
     type RelayStreamStream =
         Pin<Box<dyn tokio_stream::Stream<Item = Result<RelayFrame, Status>> + Send + 'static>>;
 
+    #[rpc_auth(auth = "sandbox")]
     async fn relay_stream(
         &self,
         request: Request<tonic::Streaming<RelayFrame>>,
     ) -> Result<Response<Self::RelayStreamStream>, Status> {
         crate::supervisor_session::handle_relay_stream(&self.state.supervisor_sessions, request)
             .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared test support
+// ---------------------------------------------------------------------------
+
+/// Shared test helpers for grpc submodule unit tests.
+#[cfg(test)]
+pub mod test_support {
+    use std::sync::Arc;
+
+    use crate::ServerState;
+    use crate::compute::new_test_runtime;
+    use crate::persistence::Store;
+    use crate::sandbox_index::SandboxIndex;
+    use crate::sandbox_watch::SandboxWatchBus;
+    use crate::supervisor_session::SupervisorSessionRegistry;
+    use crate::tracing_bus::TracingLogBus;
+    use openshell_core::Config;
+
+    /// Build an in-memory `ServerState` for unit tests.
+    pub async fn test_server_state() -> Arc<ServerState> {
+        let store = Arc::new(
+            Store::connect("sqlite::memory:?cache=shared")
+                .await
+                .unwrap(),
+        );
+        let compute = new_test_runtime(store.clone()).await;
+        Arc::new(ServerState::new(
+            Config::new(None).with_database_url("sqlite::memory:?cache=shared"),
+            store,
+            compute,
+            SandboxIndex::new(),
+            SandboxWatchBus::new(),
+            TracingLogBus::new(),
+            Arc::new(SupervisorSessionRegistry::new()),
+            None,
+        ))
     }
 }
 

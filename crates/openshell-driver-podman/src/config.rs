@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use openshell_core::config::{
-    DEFAULT_NETWORK_NAME, DEFAULT_SSH_HANDSHAKE_SKEW_SECS, DEFAULT_SSH_PORT,
-    DEFAULT_STOP_TIMEOUT_SECS, DEFAULT_SUPERVISOR_IMAGE,
-};
+use openshell_core::config::{DEFAULT_STOP_TIMEOUT_SECS, DEFAULT_SUPERVISOR_IMAGE};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+
+/// Default Podman bridge network name.
+pub const DEFAULT_NETWORK_NAME: &str = "openshell";
+pub const MACOS_PODMAN_MACHINE_HOST_GATEWAY_IP: &str = "192.168.127.254";
+
+// Re-export the shared default so existing imports inside this crate keep working.
+pub use openshell_core::config::DEFAULT_SANDBOX_PIDS_LIMIT;
 
 /// Image pull policy for sandbox and supervisor images.
 ///
@@ -61,7 +66,8 @@ impl FromStr for ImagePullPolicy {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PodmanComputeConfig {
     /// Path to the Podman API Unix socket.
     /// Default: `$XDG_RUNTIME_DIR/podman/podman.sock` (Linux),
@@ -88,23 +94,114 @@ pub struct PodmanComputeConfig {
     /// Name of the Podman bridge network.
     /// Created automatically if it does not exist.
     pub network_name: String,
-    /// SSH listen address passed to the sandbox binary.
-    pub ssh_listen_addr: String,
-    /// SSH port inside the container.
-    pub ssh_port: u16,
-    /// Shared secret for the NSSH1 SSH handshake.
-    pub ssh_handshake_secret: String,
-    /// Maximum clock skew in seconds for SSH handshake timestamps.
-    pub ssh_handshake_skew_secs: u64,
+    /// Host gateway IP used for sandbox host aliases.
+    ///
+    /// Empty uses Podman's `host-gateway` resolver. macOS defaults to
+    /// gvproxy's host-loopback IP because stale Podman machines may fail to
+    /// resolve `host-gateway` while still serving `host.containers.internal`
+    /// through gvproxy.
+    pub host_gateway_ip: String,
     /// Container stop timeout in seconds (SIGTERM → SIGKILL).
     pub stop_timeout_secs: u32,
     /// OCI image containing the openshell-sandbox supervisor binary.
     /// Mounted read-only into sandbox containers at /opt/openshell/bin
     /// using Podman's `type=image` mount.
     pub supervisor_image: String,
+    /// Host path to the CA certificate for sandbox mTLS.
+    ///
+    /// When all three TLS paths (`guest_tls_ca`, `guest_tls_cert`,
+    /// `guest_tls_key`) are set, the driver bind-mounts them into sandbox
+    /// containers and switches the auto-detected endpoint from `http://`
+    /// to `https://`.
+    pub guest_tls_ca: Option<PathBuf>,
+    /// Host path to the client certificate for sandbox mTLS.
+    pub guest_tls_cert: Option<PathBuf>,
+    /// Host path to the client private key for sandbox mTLS.
+    pub guest_tls_key: Option<PathBuf>,
+    /// Container cgroup PID limit for Podman-managed sandboxes.
+    ///
+    /// Set to `0` to leave Podman's runtime/default PID limit unchanged.
+    pub sandbox_pids_limit: i64,
 }
 
 impl PodmanComputeConfig {
+    /// Returns `true` when all three TLS paths are configured.
+    #[must_use]
+    pub fn tls_enabled(&self) -> bool {
+        self.guest_tls_ca.is_some() && self.guest_tls_cert.is_some() && self.guest_tls_key.is_some()
+    }
+
+    /// Validate TLS configuration consistency.
+    ///
+    /// Returns `Ok(())` when either all three TLS paths are set (full mTLS)
+    /// or none are set (plaintext).  Returns an error naming the missing
+    /// fields when only a subset is provided — this prevents silent
+    /// fallback to plaintext when an operator partially configures mTLS.
+    pub fn validate_tls_config(&self) -> Result<(), crate::client::PodmanApiError> {
+        let has_ca = self.guest_tls_ca.is_some();
+        let has_cert = self.guest_tls_cert.is_some();
+        let has_key = self.guest_tls_key.is_some();
+
+        // All set or none set — both are valid.
+        if (has_ca && has_cert && has_key) || (!has_ca && !has_cert && !has_key) {
+            return Ok(());
+        }
+
+        let mut missing = Vec::new();
+        if !has_ca {
+            missing.push("--podman-tls-ca / OPENSHELL_PODMAN_TLS_CA");
+        }
+        if !has_cert {
+            missing.push("--podman-tls-cert / OPENSHELL_PODMAN_TLS_CERT");
+        }
+        if !has_key {
+            missing.push("--podman-tls-key / OPENSHELL_PODMAN_TLS_KEY");
+        }
+
+        Err(crate::client::PodmanApiError::InvalidInput(format!(
+            "Partial TLS configuration: all three TLS paths must be provided together. \
+             Missing: {}",
+            missing.join(", ")
+        )))
+    }
+
+    /// Validate runtime resource-limit configuration.
+    pub fn validate_runtime_limits(&self) -> Result<(), crate::client::PodmanApiError> {
+        if self.sandbox_pids_limit < 0 {
+            return Err(crate::client::PodmanApiError::InvalidInput(
+                "sandbox_pids_limit must be zero or greater".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate optional host gateway override.
+    pub fn validate_host_gateway_ip(&self) -> Result<(), crate::client::PodmanApiError> {
+        let trimmed = self.host_gateway_ip.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        trimmed.parse::<IpAddr>().map(|_| ()).map_err(|err| {
+            crate::client::PodmanApiError::InvalidInput(format!(
+                "invalid host_gateway_ip value '{trimmed}': {err}"
+            ))
+        })
+    }
+
+    /// Resolve the default host gateway override for the current platform.
+    #[must_use]
+    pub fn default_host_gateway_ip() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            MACOS_PODMAN_MACHINE_HOST_GATEWAY_IP.to_string()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            String::new()
+        }
+    }
+
     /// Resolve the default socket path from the environment.
     ///
     /// - **macOS**: `$HOME/.local/share/containers/podman/machine/podman.sock`
@@ -123,7 +220,7 @@ impl PodmanComputeConfig {
         {
             std::env::var("XDG_RUNTIME_DIR").map_or_else(
                 |_| {
-                    let uid = nix::unistd::getuid();
+                    let uid = rustix::process::getuid().as_raw();
                     PathBuf::from(format!("/run/user/{uid}/podman/podman.sock"))
                 },
                 |xdg| PathBuf::from(xdg).join("podman/podman.sock"),
@@ -136,18 +233,19 @@ impl Default for PodmanComputeConfig {
     fn default() -> Self {
         Self {
             socket_path: Self::default_socket_path(),
-            default_image: String::new(),
+            default_image: openshell_core::image::default_sandbox_image(),
             image_pull_policy: ImagePullPolicy::default(),
             grpc_endpoint: String::new(),
             gateway_port: openshell_core::config::DEFAULT_SERVER_PORT,
             sandbox_ssh_socket_path: "/run/openshell/ssh.sock".to_string(),
             network_name: DEFAULT_NETWORK_NAME.to_string(),
-            ssh_listen_addr: String::new(),
-            ssh_port: DEFAULT_SSH_PORT,
-            ssh_handshake_secret: String::new(),
-            ssh_handshake_skew_secs: DEFAULT_SSH_HANDSHAKE_SKEW_SECS,
+            host_gateway_ip: Self::default_host_gateway_ip(),
             stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
             supervisor_image: DEFAULT_SUPERVISOR_IMAGE.to_string(),
+            guest_tls_ca: None,
+            guest_tls_cert: None,
+            guest_tls_key: None,
+            sandbox_pids_limit: DEFAULT_SANDBOX_PIDS_LIMIT,
         }
     }
 }
@@ -162,12 +260,13 @@ impl std::fmt::Debug for PodmanComputeConfig {
             .field("gateway_port", &self.gateway_port)
             .field("sandbox_ssh_socket_path", &self.sandbox_ssh_socket_path)
             .field("network_name", &self.network_name)
-            .field("ssh_listen_addr", &self.ssh_listen_addr)
-            .field("ssh_port", &self.ssh_port)
-            .field("ssh_handshake_secret", &"[REDACTED]")
-            .field("ssh_handshake_skew_secs", &self.ssh_handshake_skew_secs)
+            .field("host_gateway_ip", &self.host_gateway_ip)
             .field("stop_timeout_secs", &self.stop_timeout_secs)
             .field("supervisor_image", &self.supervisor_image)
+            .field("guest_tls_ca", &self.guest_tls_ca)
+            .field("guest_tls_cert", &self.guest_tls_cert)
+            .field("guest_tls_key", &self.guest_tls_key)
+            .field("sandbox_pids_limit", &self.sandbox_pids_limit)
             .finish()
     }
 }
@@ -201,12 +300,55 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         temp_env::with_vars([("XDG_RUNTIME_DIR", None::<&str>)], || {
             let path = PodmanComputeConfig::default_socket_path();
-            let uid = nix::unistd::getuid();
+            let uid = rustix::process::getuid().as_raw();
             assert_eq!(
                 path,
                 PathBuf::from(format!("/run/user/{uid}/podman/podman.sock"))
             );
         });
+    }
+
+    #[test]
+    fn default_config_sets_driver_owned_pids_limit() {
+        let cfg = PodmanComputeConfig::default();
+        assert_eq!(cfg.sandbox_pids_limit, DEFAULT_SANDBOX_PIDS_LIMIT);
+        assert!(cfg.validate_runtime_limits().is_ok());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn default_config_uses_gvproxy_host_gateway_ip_on_macos() {
+        let cfg = PodmanComputeConfig::default();
+        assert_eq!(cfg.host_gateway_ip, MACOS_PODMAN_MACHINE_HOST_GATEWAY_IP);
+        assert!(cfg.validate_host_gateway_ip().is_ok());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn default_config_leaves_host_gateway_ip_empty_off_macos() {
+        let cfg = PodmanComputeConfig::default();
+        assert!(cfg.host_gateway_ip.is_empty());
+        assert!(cfg.validate_host_gateway_ip().is_ok());
+    }
+
+    #[test]
+    fn host_gateway_ip_validation_rejects_invalid_values() {
+        let cfg = PodmanComputeConfig {
+            host_gateway_ip: "not-an-ip".to_string(),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg.validate_host_gateway_ip().unwrap_err();
+        assert!(err.to_string().contains("host_gateway_ip"));
+    }
+
+    #[test]
+    fn runtime_limit_validation_rejects_negative_pids_limit() {
+        let cfg = PodmanComputeConfig {
+            sandbox_pids_limit: -1,
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg.validate_runtime_limits().unwrap_err();
+        assert!(err.to_string().contains("sandbox_pids_limit"));
     }
 
     #[test]
@@ -222,5 +364,117 @@ mod tests {
                 PathBuf::from("/Users/testuser/.local/share/containers/podman/machine/podman.sock")
             );
         });
+    }
+
+    // ── TLS config validation ─────────────────────────────────────────
+
+    #[test]
+    fn validate_tls_config_all_none_is_ok() {
+        let cfg = PodmanComputeConfig::default();
+        assert!(cfg.validate_tls_config().is_ok());
+    }
+
+    #[test]
+    fn validate_tls_config_all_set_is_ok() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_ca: Some(PathBuf::from("/tls/ca.crt")),
+            guest_tls_cert: Some(PathBuf::from("/tls/tls.crt")),
+            guest_tls_key: Some(PathBuf::from("/tls/tls.key")),
+            ..PodmanComputeConfig::default()
+        };
+        assert!(cfg.validate_tls_config().is_ok());
+    }
+
+    #[test]
+    fn validate_tls_config_only_ca_is_error() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_ca: Some(PathBuf::from("/tls/ca.crt")),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("only CA should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_CERT"), "{msg}");
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_KEY"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_CA"), "{msg}");
+    }
+
+    #[test]
+    fn validate_tls_config_only_cert_is_error() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_cert: Some(PathBuf::from("/tls/tls.crt")),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("only cert should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_CA"), "{msg}");
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_KEY"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_CERT"), "{msg}");
+    }
+
+    #[test]
+    fn validate_tls_config_only_key_is_error() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_key: Some(PathBuf::from("/tls/tls.key")),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("only key should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_CA"), "{msg}");
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_CERT"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_KEY"), "{msg}");
+    }
+
+    #[test]
+    fn validate_tls_config_ca_and_cert_missing_key_is_error() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_ca: Some(PathBuf::from("/tls/ca.crt")),
+            guest_tls_cert: Some(PathBuf::from("/tls/tls.crt")),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("missing key should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_KEY"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_CA"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_CERT"), "{msg}");
+    }
+
+    #[test]
+    fn validate_tls_config_ca_and_key_missing_cert_is_error() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_ca: Some(PathBuf::from("/tls/ca.crt")),
+            guest_tls_key: Some(PathBuf::from("/tls/tls.key")),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("missing cert should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_CERT"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_CA"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_KEY"), "{msg}");
+    }
+
+    #[test]
+    fn validate_tls_config_cert_and_key_missing_ca_is_error() {
+        let cfg = PodmanComputeConfig {
+            guest_tls_cert: Some(PathBuf::from("/tls/tls.crt")),
+            guest_tls_key: Some(PathBuf::from("/tls/tls.key")),
+            ..PodmanComputeConfig::default()
+        };
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("missing CA should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("OPENSHELL_PODMAN_TLS_CA"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_CERT"), "{msg}");
+        assert!(!msg.contains("OPENSHELL_PODMAN_TLS_KEY"), "{msg}");
     }
 }

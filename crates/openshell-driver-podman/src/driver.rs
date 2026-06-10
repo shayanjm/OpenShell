@@ -10,7 +10,10 @@ use crate::watcher::{
     self, WatchStream, driver_sandbox_from_inspect, driver_sandbox_from_list_entry,
 };
 use openshell_core::ComputeDriverError;
+use openshell_core::driver_utils::supervisor_image_should_refresh;
 use openshell_core::proto::compute::v1::{DriverSandbox, GetCapabilitiesResponse};
+use std::path::PathBuf;
+use std::time::Duration;
 use tracing::{info, warn};
 
 impl From<PodmanApiError> for ComputeDriverError {
@@ -54,9 +57,71 @@ fn validated_container_name(sandbox_name: &str) -> Result<String, ComputeDriverE
     Ok(name)
 }
 
+fn sandbox_token_host_path(sandbox_id: &str) -> Result<PathBuf, ComputeDriverError> {
+    openshell_core::driver_utils::sandbox_token_path("podman-sandbox-tokens", None, sandbox_id)
+        .map_err(|err| ComputeDriverError::Message(format!("resolve state dir failed: {err}")))
+}
+
+async fn write_sandbox_token_file(
+    sandbox: &DriverSandbox,
+) -> Result<Option<PathBuf>, ComputeDriverError> {
+    let Some(spec) = sandbox.spec.as_ref() else {
+        return Ok(None);
+    };
+    if spec.sandbox_token.is_empty() {
+        return Ok(None);
+    }
+    let path = sandbox_token_host_path(&sandbox.id)?;
+    if let Some(parent) = path.parent() {
+        openshell_core::paths::create_dir_restricted(parent).map_err(|err| {
+            ComputeDriverError::Message(format!(
+                "create sandbox token directory {} failed: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    tokio::fs::write(&path, format!("{}\n", spec.sandbox_token))
+        .await
+        .map_err(|err| {
+            ComputeDriverError::Message(format!(
+                "write sandbox token file {} failed: {err}",
+                path.display()
+            ))
+        })?;
+    openshell_core::paths::set_file_owner_only(&path).map_err(|err| {
+        ComputeDriverError::Message(format!(
+            "restrict sandbox token file {} failed: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(path))
+}
+
+fn cleanup_sandbox_token_file(sandbox_id: &str) {
+    let Ok(path) = sandbox_token_host_path(sandbox_id) else {
+        return;
+    };
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(
+            sandbox_id = %sandbox_id,
+            path = %path.display(),
+            error = %err,
+            "Failed to remove Podman sandbox token file"
+        );
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 impl PodmanComputeDriver {
     /// Create a new driver, verifying the Podman socket is reachable.
     pub async fn new(mut config: PodmanComputeConfig) -> Result<Self, PodmanApiError> {
+        const MAX_PING_RETRIES: u32 = 5;
+        const PING_RETRY_DELAY: Duration = Duration::from_secs(2);
+
         if !config.socket_path.exists() {
             if cfg!(target_os = "macos") {
                 warn!(
@@ -73,12 +138,38 @@ impl PodmanComputeDriver {
             }
         }
 
+        // Validate TLS configuration before connecting.  Partial configs
+        // (e.g. CA set but cert/key missing) are rejected early so operators
+        // get a clear error instead of a silent fallback to plaintext HTTP.
+        config.validate_tls_config()?;
+        config.validate_runtime_limits()?;
+        config.validate_host_gateway_ip()?;
+
         let client = PodmanClient::new(config.socket_path.clone());
 
-        // Verify connectivity.
-        client.ping().await?;
+        // Verify connectivity, retrying briefly to tolerate transient socket
+        // unavailability (e.g. podman.socket restarting after a package
+        // upgrade). The systemd unit uses Wants=podman.socket (not Requires),
+        // so the gateway may start while the socket is briefly re-activating.
+        let mut attempts = 0;
+        loop {
+            match client.ping().await {
+                Ok(()) => break,
+                Err(e) if attempts < MAX_PING_RETRIES => {
+                    attempts += 1;
+                    warn!(
+                        attempt = attempts,
+                        max_retries = MAX_PING_RETRIES,
+                        error = %e,
+                        "Podman socket not ready, retrying"
+                    );
+                    tokio::time::sleep(PING_RETRY_DELAY).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
 
-        // Verify cgroups v2 and log system info.
+        // Verify cgroups v2, detect rootless mode, and log system info.
         match client.system_info().await {
             Ok(info) => {
                 if info.host.cgroup_version != "v2" {
@@ -92,6 +183,7 @@ impl PodmanComputeDriver {
                 info!(
                     cgroup_version = %info.host.cgroup_version,
                     network_backend = %info.host.network_backend,
+                    rootless = info.host.security.rootless,
                     "Connected to Podman"
                 );
             }
@@ -105,7 +197,7 @@ impl PodmanComputeDriver {
         // Rootless pre-flight: warn if subuid/subgid ranges look missing.
         // Not a hard error because some systems configure these via LDAP or
         // other mechanisms that /etc/subuid does not reflect.
-        if nix::unistd::getuid().as_raw() != 0 {
+        if !cfg!(target_os = "macos") && rustix::process::getuid().as_raw() != 0 {
             check_subuid_range();
         }
 
@@ -124,16 +216,24 @@ impl PodmanComputeDriver {
         // Auto-detect the gRPC callback endpoint when not explicitly
         // configured. Sandbox containers use host.containers.internal
         // (injected via hostadd with host-gateway in the container spec)
-        // to reach the gateway server on the host. This works in both
-        // rootful and rootless Podman — the bridge gateway IP does NOT
-        // work in rootless mode because it lives inside the user
-        // namespace, not on the host.
+        // to reach the gateway server on the host. The scheme is
+        // determined by whether TLS client certs are configured: when
+        // all three TLS paths are set, the endpoint uses https so the
+        // supervisor connects with mTLS.
         if config.grpc_endpoint.is_empty() {
-            config.grpc_endpoint =
-                format!("http://host.containers.internal:{}", config.gateway_port);
+            let scheme = if config.tls_enabled() {
+                "https"
+            } else {
+                "http"
+            };
+            config.grpc_endpoint = format!(
+                "{scheme}://host.containers.internal:{}",
+                config.gateway_port
+            );
             info!(
                 grpc_endpoint = %config.grpc_endpoint,
-                "Auto-detected gRPC endpoint via host.containers.internal"
+                tls = config.tls_enabled(),
+                "Auto-detected gRPC endpoint"
             );
         }
 
@@ -155,14 +255,11 @@ impl PodmanComputeDriver {
 
     /// Report driver capabilities.
     pub fn capabilities(&self) -> Result<GetCapabilitiesResponse, ComputeDriverError> {
-        let supports_gpu = Self::has_gpu_capacity();
-        Ok(GetCapabilitiesResponse {
-            driver_name: "podman".to_string(),
-            driver_version: openshell_core::VERSION.to_string(),
-            default_image: self.config.default_image.clone(),
-            supports_gpu,
-            gpu_count: 0,
-        })
+        Ok(openshell_core::driver_utils::build_capabilities_response(
+            "podman",
+            openshell_core::VERSION,
+            &self.config.default_image,
+        ))
     }
 
     #[must_use]
@@ -185,6 +282,10 @@ impl PodmanComputeDriver {
         sandbox: &DriverSandbox,
     ) -> Result<(), ComputeDriverError> {
         let gpu_requested = sandbox.spec.as_ref().is_some_and(|s| s.gpu);
+        Self::validate_gpu_request(gpu_requested)
+    }
+
+    fn validate_gpu_request(gpu_requested: bool) -> Result<(), ComputeDriverError> {
         if gpu_requested && !Self::has_gpu_capacity() {
             return Err(ComputeDriverError::Precondition(
                 "GPU sandbox requested, but no NVIDIA GPU devices are available.".to_string(),
@@ -207,12 +308,11 @@ impl PodmanComputeDriver {
         }
 
         // Validate the composed container name early, before creating any
-        // resources (secret, volume), so we don't leave orphans when the
-        // name is invalid.
+        // resources (volume), so we don't leave orphans when the name is
+        // invalid.
         let name = validated_container_name(&sandbox.name)?;
 
         let vol_name = container::volume_name(&sandbox.id);
-        let sec_name = container::secret_name(&sandbox.id);
 
         info!(
             sandbox_id = %sandbox.id,
@@ -223,15 +323,16 @@ impl PodmanComputeDriver {
 
         // 1a. Pull the supervisor image if needed. The supervisor binary
         //     is shipped in a standalone OCI image and mounted into sandbox
-        //     containers via Podman's type=image mount. Using "missing"
-        //     policy so the image is only pulled once and then cached.
+        //     containers via Podman's type=image mount. Refresh mutable tags
+        //     like latest/dev, but avoid registry checks for pinned images.
+        let supervisor_pull_policy = supervisor_image_pull_policy(&self.config.supervisor_image);
         info!(
             image = %self.config.supervisor_image,
-            policy = "missing",
+            policy = supervisor_pull_policy,
             "Ensuring supervisor image"
         );
         self.client
-            .pull_image(&self.config.supervisor_image, "missing")
+            .pull_image(&self.config.supervisor_image, supervisor_pull_policy)
             .await
             .map_err(ComputeDriverError::from)?;
 
@@ -239,7 +340,7 @@ impl PodmanComputeDriver {
         let image = container::resolve_image(sandbox, &self.config);
         if image.is_empty() {
             return Err(ComputeDriverError::Precondition(
-                "no sandbox image configured: set --sandbox-image on the server \
+                "no sandbox image configured: set default_image in [openshell.drivers.podman] \
                  or provide an image in the sandbox template"
                     .to_string(),
             ));
@@ -251,35 +352,38 @@ impl PodmanComputeDriver {
             .await
             .map_err(ComputeDriverError::from)?;
 
-        // 2. Create the SSH handshake secret via the Podman secrets API
-        //    so it is not exposed in `podman inspect` output.
-        self.client
-            .create_secret(&sec_name, self.config.ssh_handshake_secret.as_bytes())
-            .await
-            .map_err(ComputeDriverError::from)?;
-
-        // 3. Create workspace volume.
+        // 2. Create workspace volume.
         if let Err(e) = self.client.create_volume(&vol_name).await {
-            let _ = self.client.remove_secret(&sec_name).await;
             return Err(ComputeDriverError::from(e));
         }
+        let token_host_path = match write_sandbox_token_file(sandbox).await {
+            Ok(path) => path,
+            Err(e) => {
+                let _ = self.client.remove_volume(&vol_name).await;
+                return Err(e);
+            }
+        };
 
-        // 4. Create container.
-        let spec = container::build_container_spec(sandbox, &self.config);
+        // 3. Create container.
+        let spec = container::build_container_spec_with_token(
+            sandbox,
+            &self.config,
+            token_host_path.as_deref(),
+        );
         match self.client.create_container(&spec).await {
             Ok(_) => {}
             Err(PodmanApiError::Conflict(_)) => {
-                // Clean up the volume and secret we just created. They are
-                // keyed by *this* sandbox's ID, not the conflicting
-                // container's ID (which has the same name but a different
-                // ID), so they would be orphaned otherwise.
+                // Clean up the volume we just created. It is keyed by *this*
+                // sandbox's ID, not the conflicting container's ID (which
+                // has the same name but a different ID), so it would be
+                // orphaned otherwise.
                 let _ = self.client.remove_volume(&vol_name).await;
-                let _ = self.client.remove_secret(&sec_name).await;
+                cleanup_sandbox_token_file(&sandbox.id);
                 return Err(ComputeDriverError::AlreadyExists);
             }
             Err(e) => {
                 let _ = self.client.remove_volume(&vol_name).await;
-                let _ = self.client.remove_secret(&sec_name).await;
+                cleanup_sandbox_token_file(&sandbox.id);
                 return Err(ComputeDriverError::from(e));
             }
         }
@@ -293,7 +397,7 @@ impl PodmanComputeDriver {
             );
             let _ = self.client.remove_container(&name).await;
             let _ = self.client.remove_volume(&vol_name).await;
-            let _ = self.client.remove_secret(&sec_name).await;
+            cleanup_sandbox_token_file(&sandbox.id);
             return Err(ComputeDriverError::from(e));
         }
 
@@ -372,15 +476,15 @@ impl PodmanComputeDriver {
             .await;
 
         // Remove container. If NotFound, the container was removed between
-        // inspect and here (TOCTOU race); proceed with volume/secret cleanup
-        // since those resources are idempotent to remove.
+        // inspect and here (TOCTOU race); proceed with volume cleanup
+        // since the workspace volume is idempotent to remove.
         let container_existed = match self.client.remove_container(&name).await {
             Ok(()) => true,
             Err(PodmanApiError::NotFound(_)) => false,
             Err(e) => return Err(ComputeDriverError::from(e)),
         };
 
-        // Remove workspace volume and handshake secret.
+        // Remove workspace volume.
         let vol = container::volume_name(sandbox_id);
         if let Err(e) = self.client.remove_volume(&vol).await {
             warn!(
@@ -391,16 +495,7 @@ impl PodmanComputeDriver {
                 "Failed to remove workspace volume"
             );
         }
-        let sec = container::secret_name(sandbox_id);
-        if let Err(e) = self.client.remove_secret(&sec).await {
-            warn!(
-                sandbox_id = %sandbox_id,
-                sandbox_name = %sandbox_name,
-                secret = %sec,
-                error = %e,
-                "Failed to remove handshake secret"
-            );
-        }
+        cleanup_sandbox_token_file(sandbox_id);
 
         Ok(container_existed)
     }
@@ -490,6 +585,14 @@ impl PodmanComputeDriver {
     }
 }
 
+fn supervisor_image_pull_policy(image: &str) -> &'static str {
+    if supervisor_image_should_refresh(image) {
+        "newer"
+    } else {
+        "missing"
+    }
+}
+
 /// Check whether the current user has subuid/subgid ranges configured.
 ///
 /// Rootless Podman requires entries in `/etc/subuid` and `/etc/subgid` for
@@ -532,18 +635,9 @@ fn check_subuid_range() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::Full;
-    use hyper::body::Bytes;
-    use hyper::server::conn::http1;
-    use hyper::service::service_fn;
-    use hyper::{Response, StatusCode};
-    use hyper_util::rt::TokioIo;
-    use std::collections::VecDeque;
-    use std::convert::Infallible;
+    use crate::test_utils::{StubResponse, spawn_podman_stub};
+    use hyper::StatusCode;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use tokio::net::UnixListener;
 
     #[test]
     fn podman_driver_error_from_conflict() {
@@ -557,79 +651,102 @@ mod tests {
         assert!(matches!(err, ComputeDriverError::Message(_)));
     }
 
-    // ── gateway_port / grpc_endpoint auto-detection ───────────────────────
+    // ── grpc_endpoint auto-detection ───────────────────────────────────
     //
     // PodmanComputeDriver::new() fills grpc_endpoint when it is empty.
-    // These tests use for_tests() (which skips the Podman socket handshake)
-    // to verify the endpoint that ends up in the config — and therefore in
-    // OPENSHELL_ENDPOINT inside every sandbox container.
+    // The scheme (http vs https) depends on whether TLS client certs are
+    // configured. These tests simulate the auto-detection logic.
 
     #[test]
-    fn grpc_endpoint_auto_detected_from_gateway_port() {
-        let config = PodmanComputeConfig {
+    fn grpc_endpoint_http_without_tls() {
+        let mut cfg = PodmanComputeConfig {
             gateway_port: 8081,
             ..PodmanComputeConfig::default()
         };
-        // Simulate what new() does once the socket/network checks pass.
-        let mut cfg = config;
         if cfg.grpc_endpoint.is_empty() {
-            cfg.grpc_endpoint = format!("http://host.containers.internal:{}", cfg.gateway_port);
+            let scheme = if cfg.tls_enabled() { "https" } else { "http" };
+            cfg.grpc_endpoint = format!("{scheme}://host.containers.internal:{}", cfg.gateway_port);
         }
         assert_eq!(cfg.grpc_endpoint, "http://host.containers.internal:8081");
     }
 
     #[test]
-    fn grpc_endpoint_auto_detected_uses_default_port_when_gateway_port_is_default() {
-        let config = PodmanComputeConfig::default();
-        assert_eq!(
-            config.gateway_port,
-            openshell_core::config::DEFAULT_SERVER_PORT
-        );
-        let mut cfg = config;
+    fn grpc_endpoint_https_with_tls() {
+        let mut cfg = PodmanComputeConfig {
+            gateway_port: 8080,
+            guest_tls_ca: Some(PathBuf::from("/tls/ca.crt")),
+            guest_tls_cert: Some(PathBuf::from("/tls/tls.crt")),
+            guest_tls_key: Some(PathBuf::from("/tls/tls.key")),
+            ..PodmanComputeConfig::default()
+        };
         if cfg.grpc_endpoint.is_empty() {
-            cfg.grpc_endpoint = format!("http://host.containers.internal:{}", cfg.gateway_port);
+            let scheme = if cfg.tls_enabled() { "https" } else { "http" };
+            cfg.grpc_endpoint = format!("{scheme}://host.containers.internal:{}", cfg.gateway_port);
         }
-        assert_eq!(cfg.grpc_endpoint, "http://host.containers.internal:8080");
+        assert_eq!(cfg.grpc_endpoint, "https://host.containers.internal:8080");
     }
 
     #[test]
-    fn explicit_grpc_endpoint_takes_precedence_over_gateway_port() {
-        let config = PodmanComputeConfig {
+    fn partial_tls_config_returns_error() {
+        let cfg = PodmanComputeConfig {
+            gateway_port: 8080,
+            guest_tls_ca: Some(PathBuf::from("/tls/ca.crt")),
+            // guest_tls_cert and guest_tls_key not set — incomplete TLS config.
+            ..PodmanComputeConfig::default()
+        };
+        assert!(!cfg.tls_enabled());
+        let err = cfg
+            .validate_tls_config()
+            .expect_err("partial TLS config should be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("OPENSHELL_PODMAN_TLS_CERT"),
+            "error should name the missing cert: {msg}"
+        );
+        assert!(
+            msg.contains("OPENSHELL_PODMAN_TLS_KEY"),
+            "error should name the missing key: {msg}"
+        );
+    }
+
+    #[test]
+    fn explicit_grpc_endpoint_takes_precedence() {
+        let mut cfg = PodmanComputeConfig {
             grpc_endpoint: "https://gateway.internal:9000".to_string(),
             gateway_port: 8081,
             ..PodmanComputeConfig::default()
         };
-        let mut cfg = config;
         if cfg.grpc_endpoint.is_empty() {
-            cfg.grpc_endpoint = format!("http://host.containers.internal:{}", cfg.gateway_port);
+            let scheme = if cfg.tls_enabled() { "https" } else { "http" };
+            cfg.grpc_endpoint = format!("{scheme}://host.containers.internal:{}", cfg.gateway_port);
         }
         assert_eq!(cfg.grpc_endpoint, "https://gateway.internal:9000");
     }
 
-    #[derive(Clone)]
-    struct StubResponse {
-        status: StatusCode,
-        body: String,
-    }
-
-    impl StubResponse {
-        fn new(status: StatusCode, body: impl Into<String>) -> Self {
-            Self {
-                status,
-                body: body.into(),
-            }
-        }
-    }
-
-    fn unique_socket_path(test_name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock should be after unix epoch")
-            .as_nanos();
-        PathBuf::from(format!(
-            "/tmp/openshell-podman-{test_name}-{}-{nanos}.sock",
-            std::process::id()
-        ))
+    #[test]
+    fn supervisor_pull_policy_refreshes_mutable_tags_only() {
+        assert_eq!(
+            supervisor_image_pull_policy("ghcr.io/nvidia/openshell/supervisor:dev"),
+            "newer"
+        );
+        assert_eq!(
+            supervisor_image_pull_policy("ghcr.io/nvidia/openshell/supervisor:latest"),
+            "newer"
+        );
+        assert_eq!(
+            supervisor_image_pull_policy("ghcr.io/nvidia/openshell/supervisor"),
+            "newer"
+        );
+        assert_eq!(
+            supervisor_image_pull_policy(
+                "ghcr.io/nvidia/openshell/supervisor:0.0.47-dev.13-g57b71c68f"
+            ),
+            "missing"
+        );
+        assert_eq!(
+            supervisor_image_pull_policy("ghcr.io/nvidia/openshell/supervisor@sha256:abc123"),
+            "missing"
+        );
     }
 
     fn test_driver(socket_path: PathBuf) -> PodmanComputeDriver {
@@ -645,85 +762,18 @@ mod tests {
         format!("/v5.0.0{path}")
     }
 
-    fn spawn_podman_stub(
-        test_name: &str,
-        responses: Vec<StubResponse>,
-    ) -> (
-        PathBuf,
-        Arc<Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let socket_path = unique_socket_path(test_name);
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path).expect("test socket should bind");
-        let request_log = Arc::new(Mutex::new(Vec::new()));
-        let response_queue = Arc::new(Mutex::new(VecDeque::from(responses)));
-        let expected = response_queue
-            .lock()
-            .expect("response queue lock should not be poisoned")
-            .len();
-        let socket_path_for_task = socket_path.clone();
-        let log_for_task = request_log.clone();
-        let queue_for_task = response_queue;
-        let handle = tokio::spawn(async move {
-            for _ in 0..expected {
-                let (stream, _) = listener.accept().await.expect("test stub should accept");
-                let log = log_for_task.clone();
-                let queue = queue_for_task.clone();
-                let result = http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(stream),
-                        service_fn(move |req| {
-                            let log = log.clone();
-                            let queue = queue.clone();
-                            async move {
-                                let path = req.uri().path_and_query().map_or_else(
-                                    || req.uri().path().to_string(),
-                                    |pq| pq.as_str().to_string(),
-                                );
-                                log.lock()
-                                    .expect("request log lock should not be poisoned")
-                                    .push(format!("{} {}", req.method(), path));
-                                let response = queue
-                                    .lock()
-                                    .expect("response queue lock should not be poisoned")
-                                    .pop_front()
-                                    .expect("stub response should exist");
-                                Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(response.status)
-                                        .body(Full::new(Bytes::from(response.body)))
-                                        .expect("stub response should build"),
-                                )
-                            }
-                        }),
-                    )
-                    .await;
-                // The one-shot test client can close the Unix socket after the
-                // response, which Hyper reports as a shutdown error. Let the
-                // request log assertions below decide whether the stub served
-                // the expected API calls.
-                let _ = result;
-            }
-            let _ = std::fs::remove_file(&socket_path_for_task);
-        });
-        (socket_path, request_log, handle)
-    }
-
     #[tokio::test]
     async fn delete_sandbox_cleans_up_with_request_id_when_container_is_already_gone() {
         let sandbox_id = "sandbox-123";
         let sandbox_name = "demo";
         let container_name = container::container_name(sandbox_name);
         let volume_name = container::volume_name(sandbox_id);
-        let secret_name = container::secret_name(sandbox_id);
         let (socket_path, request_log, handle) = spawn_podman_stub(
             "delete-not-found",
             vec![
                 StubResponse::new(StatusCode::NOT_FOUND, r#"{"message":"gone"}"#),
                 StubResponse::new(StatusCode::NOT_FOUND, r#"{"message":"gone"}"#),
                 StubResponse::new(StatusCode::NOT_FOUND, r#"{"message":"gone"}"#),
-                StubResponse::new(StatusCode::NO_CONTENT, ""),
                 StubResponse::new(StatusCode::NO_CONTENT, ""),
             ],
         );
@@ -763,10 +813,6 @@ mod tests {
                     "DELETE {}",
                     api_path(&format!("/libpod/volumes/{volume_name}"))
                 ),
-                format!(
-                    "DELETE {}",
-                    api_path(&format!("/libpod/secrets/{secret_name}"))
-                ),
             ]
         );
         let _ = std::fs::remove_file(socket_path);
@@ -778,7 +824,6 @@ mod tests {
         let sandbox_name = "demo";
         let container_name = container::container_name(sandbox_name);
         let volume_name = container::volume_name(sandbox_id);
-        let secret_name = container::secret_name(sandbox_id);
         let inspect_body = serde_json::json!({
             "Id": "container-id",
             "Name": format!("/{container_name}"),
@@ -800,7 +845,6 @@ mod tests {
                 StubResponse::new(StatusCode::NO_CONTENT, ""),
                 StubResponse::new(StatusCode::NO_CONTENT, ""),
                 StubResponse::new(StatusCode::NO_CONTENT, ""),
-                StubResponse::new(StatusCode::NO_CONTENT, ""),
             ],
         );
         let driver = test_driver(socket_path.clone());
@@ -818,16 +862,10 @@ mod tests {
             .clone();
         assert_eq!(
             requests[3..],
-            [
-                format!(
-                    "DELETE {}",
-                    api_path(&format!("/libpod/volumes/{volume_name}"))
-                ),
-                format!(
-                    "DELETE {}",
-                    api_path(&format!("/libpod/secrets/{secret_name}"))
-                ),
-            ]
+            [format!(
+                "DELETE {}",
+                api_path(&format!("/libpod/volumes/{volume_name}"))
+            )]
         );
         let _ = std::fs::remove_file(socket_path);
     }

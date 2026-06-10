@@ -4,7 +4,9 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Borders, Cell, Padding, Row, Table};
+
+use super::draw_empty_message;
 
 use crate::app::{App, MiddlePaneTab};
 
@@ -72,14 +74,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
     frame.render_widget(table, area);
 
     if app.global_settings.is_empty() {
-        let inner = Rect {
-            x: area.x + 2,
-            y: area.y + 2,
-            width: area.width.saturating_sub(4),
-            height: area.height.saturating_sub(3),
-        };
-        let msg = Paragraph::new(Span::styled(" No settings available.", t.muted));
-        frame.render_widget(msg, inner);
+        draw_empty_message(frame, area, " No settings available.", t.muted);
     }
 
     // Draw edit overlay if active.
@@ -125,46 +120,10 @@ fn draw_edit_overlay(
     edit: &crate::app::SettingEditState,
     area: Rect,
 ) {
-    let t = &app.theme;
     let Some(entry) = app.global_settings.get(edit.index) else {
         return;
     };
-
-    let title = format!(" Edit: {} ({}) ", entry.key, entry.kind.as_str());
-    let mut lines = vec![
-        Line::from(Span::styled(&title, t.heading)),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Value: ", t.muted),
-            Span::styled(&edit.input, t.text),
-            Span::styled("_", t.accent),
-        ]),
-    ];
-
-    if let Some(ref err) = edit.error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(err, t.status_err)));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("[Enter]", t.key_hint),
-        Span::styled(" Confirm  ", t.muted),
-        Span::styled("[Esc]", t.key_hint),
-        Span::styled(" Cancel", t.muted),
-    ]));
-
-    // content lines + 2 for border
-    let popup_height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let popup = centered_rect(50, popup_height, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(t.border_focused)
-        .padding(Padding::horizontal(1));
-
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    super::draw_setting_edit_overlay(frame, &entry.key, entry.kind, edit, area, &app.theme);
 }
 
 fn draw_confirm_set(frame: &mut Frame<'_>, app: &App, idx: usize, area: Rect) {
@@ -173,10 +132,6 @@ fn draw_confirm_set(frame: &mut Frame<'_>, app: &App, idx: usize, area: Rect) {
         return;
     };
     let new_value = app.setting_edit.as_ref().map_or("-", |e| e.input.as_str());
-
-    // 7 content lines + 2 border rows = 9 outer height.
-    let popup = centered_rect(60, 9, area);
-    frame.render_widget(Clear, popup);
 
     let lines = vec![
         Line::from(Span::styled(" Confirm Global Setting Change ", t.heading)),
@@ -202,12 +157,7 @@ fn draw_confirm_set(frame: &mut Frame<'_>, app: &App, idx: usize, area: Rect) {
         ]),
     ];
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(t.border_focused)
-        .padding(Padding::horizontal(1));
-
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    super::draw_confirm_popup(frame, lines, t.border_focused, 60, area);
 }
 
 fn draw_confirm_delete(frame: &mut Frame<'_>, app: &App, idx: usize, area: Rect) {
@@ -238,17 +188,5 @@ fn draw_confirm_delete(frame: &mut Frame<'_>, app: &App, idx: usize, area: Rect)
         ]),
     ];
 
-    // content lines + 2 for border
-    let popup_height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let popup = centered_rect(60, popup_height, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(t.status_err)
-        .padding(Padding::horizontal(1));
-
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    super::draw_confirm_popup(frame, lines, t.status_err, 60, area);
 }
-
-use super::centered_popup as centered_rect;

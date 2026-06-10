@@ -181,6 +181,18 @@ pub struct KubernetesComputeConfig {
     /// Applied when a `CreateSandbox` request does not specify one.
     /// Empty string (default) = omit the field, using the cluster default.
     pub default_runtime_class_name: String,
+    /// Default Kubernetes `nodeSelector` applied to every sandbox pod.
+    /// Merged with any per-request `node_selector`/driver-config selectors
+    /// (per-request keys win on conflict). Empty (default) = omit the field.
+    /// `BTreeMap` keeps key ordering deterministic in emitted pod specs.
+    #[serde(default)]
+    pub sandbox_node_selector: std::collections::BTreeMap<String, String>,
+    /// Default Kubernetes `tolerations` appended to every sandbox pod.
+    /// Each entry is a raw Kubernetes Toleration object. Appended to any
+    /// per-request/driver-config tolerations rather than replacing them.
+    /// Empty (default) = omit the field.
+    #[serde(default)]
+    pub sandbox_tolerations: Vec<serde_json::Value>,
     /// Lifetime (seconds) of the projected `ServiceAccount` token kubelet
     /// writes into each sandbox pod. Used only for the one-shot
     /// `IssueSandboxToken` bootstrap exchange — the gateway-minted JWT
@@ -223,6 +235,8 @@ impl Default for KubernetesComputeConfig {
             app_armor_profile: None,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE.to_string(),
             default_runtime_class_name: String::new(),
+            sandbox_node_selector: std::collections::BTreeMap::new(),
+            sandbox_tolerations: Vec::new(),
             sa_token_ttl_secs: 3600,
         }
     }
@@ -296,6 +310,33 @@ mod tests {
     fn default_runtime_class_name_is_empty() {
         let cfg = KubernetesComputeConfig::default();
         assert!(cfg.default_runtime_class_name.is_empty());
+    }
+
+    #[test]
+    fn sandbox_node_selector_and_tolerations_default_empty() {
+        let cfg = KubernetesComputeConfig::default();
+        assert!(cfg.sandbox_node_selector.is_empty());
+        assert!(cfg.sandbox_tolerations.is_empty());
+    }
+
+    #[test]
+    fn serde_override_sandbox_node_selector_and_tolerations() {
+        let json = serde_json::json!({
+            "sandbox_node_selector": {"pool": "openshell"},
+            "sandbox_tolerations": [{
+                "key": "dedicated",
+                "operator": "Equal",
+                "value": "openshell",
+                "effect": "NoSchedule"
+            }]
+        });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            cfg.sandbox_node_selector.get("pool").map(String::as_str),
+            Some("openshell")
+        );
+        assert_eq!(cfg.sandbox_tolerations.len(), 1);
+        assert_eq!(cfg.sandbox_tolerations[0]["key"], "dedicated");
     }
 
     #[test]

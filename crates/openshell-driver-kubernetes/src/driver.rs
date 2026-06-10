@@ -373,6 +373,8 @@ impl KubernetesComputeDriver {
             app_armor_profile: self.config.app_armor_profile.as_ref(),
             workspace_default_storage_size: &self.config.workspace_default_storage_size,
             default_runtime_class_name: &self.config.default_runtime_class_name,
+            sandbox_node_selector: &self.config.sandbox_node_selector,
+            sandbox_tolerations: &self.config.sandbox_tolerations,
             sa_token_ttl_secs: self.config.effective_sa_token_ttl_secs(),
         };
         obj.data = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params);
@@ -1087,10 +1089,21 @@ struct SandboxPodParams<'a> {
     app_armor_profile: Option<&'a AppArmorProfile>,
     workspace_default_storage_size: &'a str,
     default_runtime_class_name: &'a str,
+    /// Driver-wide default `nodeSelector` merged into every sandbox pod.
+    sandbox_node_selector: &'a BTreeMap<String, String>,
+    /// Driver-wide default `tolerations` appended to every sandbox pod.
+    sandbox_tolerations: &'a [serde_json::Value],
     /// Lifetime (seconds) of the projected `ServiceAccount` token used
     /// for the bootstrap `IssueSandboxToken` exchange.
     sa_token_ttl_secs: i64,
 }
+
+/// Shared empty default for `SandboxPodParams::sandbox_node_selector` so the
+/// `Default` impl can hand out a `'static` reference without allocating.
+/// `BTreeMap` has a `Drop` impl, so it cannot be borrowed from a `const`;
+/// a `LazyLock` provides the stable `'static` storage.
+static EMPTY_NODE_SELECTOR: std::sync::LazyLock<BTreeMap<String, String>> =
+    std::sync::LazyLock::new(BTreeMap::new);
 
 impl Default for SandboxPodParams<'_> {
     fn default() -> Self {
@@ -1112,6 +1125,8 @@ impl Default for SandboxPodParams<'_> {
             app_armor_profile: None,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
             default_runtime_class_name: "",
+            sandbox_node_selector: &EMPTY_NODE_SELECTOR,
+            sandbox_tolerations: &[],
             sa_token_ttl_secs: 3600,
         }
     }
@@ -1271,6 +1286,28 @@ fn sandbox_template_to_k8s(
         spec.insert("tolerations".to_string(), tolerations);
     }
     apply_pod_driver_config(&mut spec, &driver_config.pod);
+
+    // Driver-wide default scheduling constraints. Applied after the
+    // per-request template and driver_config so they layer additively:
+    // nodeSelector keys merge (request keys win on conflict) and
+    // tolerations are appended to any already present rather than
+    // replacing them. Empty values leave the pod spec byte-identical.
+    if !params.sandbox_node_selector.is_empty() {
+        let node_selector = spec
+            .entry("nodeSelector".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        merge_string_map(node_selector, params.sandbox_node_selector);
+    }
+    if !params.sandbox_tolerations.is_empty() {
+        let tolerations = spec
+            .entry("tolerations".to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(existing) = tolerations.as_array_mut() {
+            existing.extend(params.sandbox_tolerations.iter().cloned());
+        } else {
+            *tolerations = serde_json::Value::Array(params.sandbox_tolerations.to_vec());
+        }
+    }
 
     // Per-sandbox platform_config.host_users overrides the cluster-wide default.
     let use_user_namespaces = platform_config_bool(template, "host_users")
@@ -2483,6 +2520,143 @@ mod tests {
             pod_template["spec"]["runtimeClassName"],
             serde_json::json!(null)
         );
+    }
+
+    #[test]
+    fn config_sandbox_node_selector_and_tolerations_applied_when_set() {
+        let template = SandboxTemplate::default();
+        let node_selector: BTreeMap<String, String> =
+            std::iter::once(("pool".to_string(), "openshell".to_string())).collect();
+        let tolerations = vec![serde_json::json!({
+            "key": "dedicated",
+            "operator": "Equal",
+            "value": "openshell",
+            "effect": "NoSchedule"
+        })];
+
+        let pod_template = {
+            let params = SandboxPodParams {
+                sandbox_node_selector: &node_selector,
+                sandbox_tolerations: &tolerations,
+                ..SandboxPodParams::default()
+            };
+            sandbox_template_to_k8s(
+                &template,
+                false,
+                &std::collections::HashMap::new(),
+                false,
+                &params,
+            )
+        };
+
+        assert_eq!(
+            pod_template["spec"]["nodeSelector"]["pool"],
+            serde_json::json!("openshell")
+        );
+        let emitted = pod_template["spec"]["tolerations"]
+            .as_array()
+            .expect("tolerations should be an array");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["key"], "dedicated");
+        assert_eq!(emitted[0]["effect"], "NoSchedule");
+    }
+
+    #[test]
+    fn config_sandbox_node_selector_and_tolerations_omitted_when_empty() {
+        let template = SandboxTemplate::default();
+        let pod_template = {
+            let params = SandboxPodParams::default();
+            sandbox_template_to_k8s(
+                &template,
+                false,
+                &std::collections::HashMap::new(),
+                false,
+                &params,
+            )
+        };
+
+        assert!(
+            pod_template["spec"].get("nodeSelector").is_none(),
+            "nodeSelector must be absent when config selector is empty"
+        );
+        assert!(
+            pod_template["spec"].get("tolerations").is_none(),
+            "tolerations must be absent when config tolerations are empty"
+        );
+    }
+
+    #[test]
+    fn config_sandbox_tolerations_append_to_existing_template_tolerations() {
+        // Template already carries a toleration via platform_config.
+        let existing = Struct {
+            fields: [
+                (
+                    "key".to_string(),
+                    Value {
+                        kind: Some(Kind::StringValue("nvidia.com/gpu".to_string())),
+                    },
+                ),
+                (
+                    "operator".to_string(),
+                    Value {
+                        kind: Some(Kind::StringValue("Exists".to_string())),
+                    },
+                ),
+                (
+                    "effect".to_string(),
+                    Value {
+                        kind: Some(Kind::StringValue("NoSchedule".to_string())),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let template = SandboxTemplate {
+            platform_config: Some(Struct {
+                fields: std::iter::once((
+                    "tolerations".to_string(),
+                    Value {
+                        kind: Some(Kind::ListValue(prost_types::ListValue {
+                            values: vec![Value {
+                                kind: Some(Kind::StructValue(existing)),
+                            }],
+                        })),
+                    },
+                ))
+                .collect(),
+            }),
+            ..SandboxTemplate::default()
+        };
+
+        let tolerations = vec![serde_json::json!({
+            "key": "dedicated",
+            "operator": "Equal",
+            "value": "openshell",
+            "effect": "NoSchedule"
+        })];
+
+        let pod_template = {
+            let params = SandboxPodParams {
+                sandbox_tolerations: &tolerations,
+                ..SandboxPodParams::default()
+            };
+            sandbox_template_to_k8s(
+                &template,
+                false,
+                &std::collections::HashMap::new(),
+                false,
+                &params,
+            )
+        };
+
+        let emitted = pod_template["spec"]["tolerations"]
+            .as_array()
+            .expect("tolerations should be an array");
+        // Existing template toleration is preserved, config one appended.
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0]["key"], "nvidia.com/gpu");
+        assert_eq!(emitted[1]["key"], "dedicated");
     }
 
     #[test]

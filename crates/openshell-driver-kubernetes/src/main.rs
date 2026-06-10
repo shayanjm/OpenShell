@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::Parser;
-use miette::{IntoDiagnostic, Result};
+use miette::{IntoDiagnostic, Result, WrapErr};
 use std::net::SocketAddr;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -86,12 +86,70 @@ struct Args {
     #[arg(long, env = "OPENSHELL_K8S_APP_ARMOR_PROFILE")]
     app_armor_profile: Option<AppArmorProfile>,
 
+    /// Default Kubernetes `nodeSelector` for sandbox pods, as a JSON object
+    /// string (e.g. `{"pool":"openshell"}`). Merged with any per-request
+    /// selectors. Unset/empty omits the field, using the cluster default.
+    #[arg(long, env = "OPENSHELL_SANDBOX_NODE_SELECTOR")]
+    sandbox_node_selector: Option<String>,
+
+    /// Default Kubernetes `tolerations` for sandbox pods, as a JSON array
+    /// string of Toleration objects
+    /// (e.g. `[{"key":"x","operator":"Equal","value":"true","effect":"NoSchedule"}]`).
+    /// Appended to any per-request tolerations. Unset/empty omits the field.
+    #[arg(long, env = "OPENSHELL_SANDBOX_TOLERATIONS")]
+    sandbox_tolerations: Option<String>,
+
     /// Lifetime (seconds) of the projected `ServiceAccount` token
     /// kubelet writes into each sandbox pod for the `IssueSandboxToken`
     /// bootstrap exchange. Kubelet enforces a minimum of 600s; the
     /// gateway clamps values outside `[600, 86400]`. Default 3600.
     #[arg(long, env = "OPENSHELL_K8S_SA_TOKEN_TTL_SECS", default_value_t = 3600)]
     sa_token_ttl_secs: i64,
+}
+
+/// Parse a JSON object string into a `BTreeMap<String, String>`.
+/// `None`/empty input yields an empty map. Invalid JSON, a non-object
+/// top level, or non-string values produce a clear startup error.
+fn parse_node_selector(
+    raw: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .into_diagnostic()
+        .wrap_err("OPENSHELL_SANDBOX_NODE_SELECTOR is not valid JSON")?;
+    let serde_json::Value::Object(map) = value else {
+        return Err(miette::miette!(
+            "OPENSHELL_SANDBOX_NODE_SELECTOR must be a JSON object of string values"
+        ));
+    };
+    map.into_iter()
+        .map(|(k, v)| match v {
+            serde_json::Value::String(s) => Ok((k, s)),
+            _ => Err(miette::miette!(
+                "OPENSHELL_SANDBOX_NODE_SELECTOR value for key '{k}' must be a string"
+            )),
+        })
+        .collect()
+}
+
+/// Parse a JSON array string into a `Vec<serde_json::Value>` of Toleration
+/// objects. `None`/empty input yields an empty vec. Invalid JSON or a
+/// non-array top level produces a clear startup error.
+fn parse_tolerations(raw: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .into_diagnostic()
+        .wrap_err("OPENSHELL_SANDBOX_TOLERATIONS is not valid JSON")?;
+    match value {
+        serde_json::Value::Array(items) => Ok(items),
+        _ => Err(miette::miette!(
+            "OPENSHELL_SANDBOX_TOLERATIONS must be a JSON array of Toleration objects"
+        )),
+    }
 }
 
 #[tokio::main]
@@ -128,6 +186,8 @@ async fn main() -> Result<()> {
         }),
         default_runtime_class_name: std::env::var("OPENSHELL_K8S_DEFAULT_RUNTIME_CLASS_NAME")
             .unwrap_or_default(),
+        sandbox_node_selector: parse_node_selector(args.sandbox_node_selector.as_deref())?,
+        sandbox_tolerations: parse_tolerations(args.sandbox_tolerations.as_deref())?,
         sa_token_ttl_secs: args.sa_token_ttl_secs,
     })
     .await
